@@ -119,6 +119,12 @@ pub struct Status {
     pub log_tail: VecDeque<String>,
     pub error: Option<String>,
     pub last_event: String,
+    // Single-window mode (WGCW).
+    pub window_active: bool,
+    pub window_hwnd: u64,
+    pub window_title: String,
+    pub window_work: String,
+    pub borderless: bool,
 }
 
 pub struct AppState {
@@ -128,6 +134,11 @@ pub struct AppState {
     pub menu_toggle_seq: u64,
     pub settings_rev: u64,
     pub quit: bool,
+    // Single-window capture target (runtime only, not saved to config).
+    pub window_hwnd: u64,
+    pub window_title: String,
+    pub window_w: u32,
+    pub window_h: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +150,9 @@ pub enum EngineCommand {
     Screenshot,
     Record,
     WindowMode,
+    SelectWindow(u64),
+    WindowFullscreen,
+    ToggleBorderless,
     NrPassesUp,
     NrPassesDown,
     ScaleUp,
@@ -452,6 +466,7 @@ fn spawn_worker(
         .map_err(|e| format!("failed to start worker: {}", e))?;
     let pid = child.id();
     WORKER_PID.store(pid, Ordering::Relaxed);
+    winutil::set_worker_pid(pid);
     winutil::set_pid_priority(pid, &s.process_priority);
     log_to_file(
         log,
@@ -634,6 +649,96 @@ enum Flow {
     Restart,
 }
 
+fn clear_window_target(st: &mut AppState) {
+    if st.window_hwnd != 0 {
+        let hwnd = st.window_hwnd as usize as windows_sys::Win32::Foundation::HWND;
+        winutil::set_borderless(hwnd, false);
+    }
+    st.window_hwnd = 0;
+    st.window_title.clear();
+    st.window_w = 0;
+    st.window_h = 0;
+    st.status.window_active = false;
+    st.status.window_hwnd = 0;
+    st.status.window_title.clear();
+    st.status.window_work.clear();
+    st.status.borderless = false;
+}
+
+/// Validate and remember a window target, restoring it if minimised.
+/// Returns Restart when the worker pipeline must be rebuilt for it.
+fn select_window_target(
+    state: &Arc<Mutex<AppState>>,
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    log: &Arc<Mutex<File>>,
+) -> Flow {
+    if hwnd.is_null() || !winutil::is_capturable_hwnd(hwnd) {
+        log_to_file(log, "[rs] window mode: this window cannot be captured");
+        if let Ok(mut st) = state.lock() {
+            st.status.last_event = "This window cannot be captured".into();
+        }
+        return Flow::Continue;
+    }
+    let hwnd_u = hwnd as usize as u64;
+    {
+        if let Ok(st) = state.lock() {
+            if st.window_hwnd == hwnd_u && st.status.window_active {
+                return Flow::Continue;
+            }
+        }
+    }
+    if winutil::is_iconic(hwnd) {
+        winutil::restore_window(hwnd);
+        thread::sleep(Duration::from_millis(250));
+    }
+    let rect = winutil::window_frame_rect(hwnd);
+    let (w, h) = match rect {
+        Some((_, _, w, h)) if w >= 64 && h >= 64 => (w, h),
+        _ => {
+            log_to_file(log, "[rs] window mode: window too small to process");
+            if let Ok(mut st) = state.lock() {
+                st.status.last_event = "This window is too small to process".into();
+            }
+            return Flow::Continue;
+        }
+    };
+    let title = {
+        let t = winutil::window_title(hwnd);
+        if t.trim().is_empty() {
+            "Window mode".to_string()
+        } else {
+            t
+        }
+    };
+    let mut st = match state.lock() {
+        Ok(st) => st,
+        Err(_) => return Flow::Continue,
+    };
+    if st.window_hwnd != 0 && st.window_hwnd != hwnd_u {
+        let old = st.window_hwnd as usize as windows_sys::Win32::Foundation::HWND;
+        winutil::set_borderless(old, false);
+        st.status.borderless = false;
+    }
+    st.window_hwnd = hwnd_u;
+    st.window_title = title.clone();
+    st.window_w = 0;
+    st.window_h = 0;
+    st.status.window_active = true;
+    st.status.window_hwnd = hwnd_u;
+    st.status.window_title = title.clone();
+    st.status.window_work = format!("{}x{}", w, h);
+    st.status.borderless = false;
+    log_to_file(
+        log,
+        &format!(
+            "[rs] window mode on: '{}' (0x{:X}) {}x{}",
+            title, hwnd_u, w, h
+        ),
+    );
+    Flow::Restart
+}
+
+
 fn handle_command(
     cmd: EngineCommand,
     state: &Arc<Mutex<AppState>>,
@@ -720,8 +825,72 @@ fn handle_command(
             save_config(cfg, state, log);
             Flow::Continue
         }
-        EngineCommand::Screenshot | EngineCommand::Record | EngineCommand::WindowMode => {
+        EngineCommand::Screenshot | EngineCommand::Record => {
             log_to_file(log, "[rs] hotkey action is not available in the Rust build yet");
+            Flow::Continue
+        }
+        EngineCommand::WindowMode => {
+            let active = state.lock().map(|st| st.window_hwnd != 0).unwrap_or(false);
+            if active {
+                if let Ok(mut st) = state.lock() {
+                    clear_window_target(&mut st);
+                }
+                log_to_file(log, "[rs] window mode off: back to fullscreen");
+                return Flow::Restart;
+            }
+            // Window under the cursor first, then the focused window.
+            let target = winutil::capture_target_window();
+            if target.is_null() {
+                log_to_file(log, "[rs] window mode: no window to capture");
+                if let Ok(mut st) = state.lock() {
+                    st.status.last_event = "No window to capture - focus one first".into();
+                }
+                return Flow::Continue;
+            }
+            select_window_target(state, target, log)
+        }
+        EngineCommand::SelectWindow(hwnd) => {
+            if hwnd == 0 {
+                if let Ok(mut st) = state.lock() {
+                    if st.window_hwnd != 0 {
+                        clear_window_target(&mut st);
+                        log_to_file(log, "[rs] window mode off: back to fullscreen");
+                        return Flow::Restart;
+                    }
+                }
+                return Flow::Continue;
+            }
+            let h = hwnd as usize as windows_sys::Win32::Foundation::HWND;
+            select_window_target(state, h, log)
+        }
+        EngineCommand::WindowFullscreen => {
+            let active = state.lock().map(|st| st.window_hwnd != 0).unwrap_or(false);
+            if !active {
+                return Flow::Continue;
+            }
+            if let Ok(mut st) = state.lock() {
+                clear_window_target(&mut st);
+            }
+            log_to_file(log, "[rs] window mode off: back to fullscreen");
+            Flow::Restart
+        }
+        EngineCommand::ToggleBorderless => {
+            if let Ok(mut st) = state.lock() {
+                if st.window_hwnd != 0 {
+                    let hwnd = st.window_hwnd as usize as windows_sys::Win32::Foundation::HWND;
+                    let on = !st.status.borderless;
+                    if winutil::set_borderless(hwnd, on) || !on {
+                        st.status.borderless = on;
+                        log_to_file(
+                            log,
+                            &format!(
+                                "[rs] borderless {}",
+                                if on { "on: full monitor" } else { "off: frame restored" }
+                            ),
+                        );
+                    }
+                }
+            }
             Flow::Continue
         }
         EngineCommand::Update { settings, restart } => {
@@ -801,6 +970,7 @@ fn handle_command(
             Flow::Restart
         }
         EngineCommand::Quit => {
+            winutil::restore_all_borderless();
             if let Ok(mut st) = state.lock() {
                 st.quit = true;
                 st.menu_open = false;
@@ -859,7 +1029,15 @@ fn run_session(
     log: &Arc<Mutex<File>>,
     force_bundled: bool,
 ) -> Result<Flow, String> {
-    let s = state.lock().map_err(|_| "state lock poisoned")?.settings.clone();
+    let (mut s, mut window_hwnd, win_w, win_h) = {
+        let st = state.lock().map_err(|_| "state lock poisoned")?;
+        (
+            st.settings.clone(),
+            st.window_hwnd,
+            st.window_w,
+            st.window_h,
+        )
+    };
     if !s.capture_in_worker {
         return Err(
             "capture_in_worker=false is not supported by this Rust build: enable worker DDA capture"
@@ -871,6 +1049,44 @@ fn run_session(
             "worker_present=false is not supported by this Rust build: the worker presents its own overlay"
                 .into(),
         );
+    }
+    let mut window_invalid = false;
+    if window_hwnd != 0 {
+        let hw = window_hwnd as usize as windows_sys::Win32::Foundation::HWND;
+        if !winutil::is_window(hw) || !winutil::is_capturable_hwnd(hw) {
+            window_invalid = true;
+        } else {
+            if winutil::is_iconic(hw) {
+                winutil::restore_window(hw);
+                thread::sleep(Duration::from_millis(250));
+            }
+            let rect = if win_w >= 64 && win_h >= 64 {
+                Some((0, 0, win_w as i32, win_h as i32))
+            } else {
+                winutil::window_frame_rect(hw)
+            };
+            match rect {
+                Some((_, _, w, h)) if w >= 64 && h >= 64 => {
+                    // Single-window mode builds the pipeline for the window's
+                    // real frame size; work/flow sizes follow work_scale.
+                    s.full_w = w as u32;
+                    s.full_h = h as u32;
+                    s.recompute_work();
+                }
+                _ => window_invalid = true,
+            }
+        }
+    }
+    if window_invalid {
+        log_to_file(
+            log,
+            "[rs] window target is gone or too small - back to fullscreen",
+        );
+        if let Ok(mut st) = state.lock() {
+            clear_window_target(&mut st);
+            s = st.settings.clone();
+        }
+        window_hwnd = 0;
     }
     {
         let mut st = state.lock().map_err(|_| "state lock poisoned")?;
@@ -887,13 +1103,30 @@ fn run_session(
         st.status.source_fps = 0.0;
         st.status.error = None;
         st.status.active_params_sig = 0;
+        st.status.window_active = window_hwnd != 0;
+        st.status.window_hwnd = window_hwnd;
+        if window_hwnd != 0 {
+            st.status.window_title = st.window_title.clone();
+            st.status.window_work = format!("{}x{}", s.work_w, s.work_h);
+            let hw = window_hwnd as usize as windows_sys::Win32::Foundation::HWND;
+            st.status.borderless = winutil::is_borderless(hw);
+        } else {
+            st.status.window_title.clear();
+            st.status.window_work.clear();
+            st.status.borderless = false;
+        }
     }
     log_to_file(
         log,
         &format!(
-            "[rs] starting worker: work {}x{} full {}x{}, scale {:.2}, FG={} x{}, bundled_nr={}",
+            "[rs] starting worker: work {}x{} full {}x{}, scale {:.2}, FG={} x{}, bundled_nr={}{}",
             s.work_w, s.work_h, s.full_w, s.full_h, s.work_scale,
-            s.frame_generation, s.frame_multiplier, force_bundled
+            s.frame_generation, s.frame_multiplier, force_bundled,
+            if window_hwnd != 0 {
+                format!(", window=0x{:X}", window_hwnd)
+            } else {
+                String::new()
+            }
         ),
     );
 
@@ -994,19 +1227,79 @@ fn run_session(
         &format!("[rs] WNDO ok: worker presents {}x{}", s.full_w, s.full_h),
     );
 
-    // ---- DDA1 -------------------------------------------------------------
-    send_ack_cmd(&mut guard.w().child, DDA_MAGIC, s.full_w, s.full_h)?;
-    let dack = wait_ack(&mut guard.w().child, DACK_MAGIC, "DACK", log)?;
-    if dack.ok != 1 {
-        return Err(format!(
-            "worker refused Desktop Duplication capture (DACK ok={}) - is the desktop interactive?",
-            dack.ok
-        ));
+    // ---- DDA1 (fullscreen) or WGCW (single window) ------------------------
+    if window_hwnd != 0 {
+        write_child(&mut guard.w().child, &pack_wgc(window_hwnd, 0))?;
+        let wgak = wait_ack(&mut guard.w().child, WGC_ACK_MAGIC, "WGAK", log)?;
+        if wgak.ok != 1 {
+            log_to_file(
+                log,
+                &format!(
+                    "[rs] WGCW refused (ok={}) - worker could not capture that window; back to fullscreen",
+                    wgak.ok
+                ),
+            );
+            if let Ok(mut st) = state.lock() {
+                clear_window_target(&mut st);
+                st.status.last_event = "This window cannot be captured".into();
+            }
+            return Ok(Flow::Restart);
+        }
+        let (aw, ah) = (wgak.arg1, wgak.arg2);
+        if aw < 64 || ah < 64 {
+            log_to_file(
+                log,
+                &format!("[rs] WGCW size {}x{} too small - back to fullscreen", aw, ah),
+            );
+            if let Ok(mut st) = state.lock() {
+                clear_window_target(&mut st);
+                st.status.last_event = "This window is too small to process".into();
+            }
+            return Ok(Flow::Restart);
+        }
+        if aw != s.full_w || ah != s.full_h {
+            // The real capture size is authoritative: remember it and rebuild
+            // this session for the size WGC actually produces.
+            log_to_file(
+                log,
+                &format!(
+                    "[rs] WGCW real capture {}x{} (planned {}x{}) - resizing session",
+                    aw, ah, s.full_w, s.full_h
+                ),
+            );
+            if let Ok(mut st) = state.lock() {
+                st.window_w = aw;
+                st.window_h = ah;
+            }
+            return Ok(Flow::Restart);
+        }
+        if let Ok(mut st) = state.lock() {
+            st.window_w = aw;
+            st.window_h = ah;
+            st.status.window_active = true;
+            st.status.window_work = format!("{}x{}", s.work_w, s.work_h);
+        }
+        log_to_file(
+            log,
+            &format!(
+                "[rs] WGCW ok: {}x{} (single window '{}')",
+                aw, ah, state.lock().map(|st| st.window_title.clone()).unwrap_or_default()
+            ),
+        );
+    } else {
+        send_ack_cmd(&mut guard.w().child, DDA_MAGIC, s.full_w, s.full_h)?;
+        let dack = wait_ack(&mut guard.w().child, DACK_MAGIC, "DACK", log)?;
+        if dack.ok != 1 {
+            return Err(format!(
+                "worker refused Desktop Duplication capture (DACK ok={}) - is the desktop interactive?",
+                dack.ok
+            ));
+        }
+        log_to_file(
+            log,
+            &format!("[rs] DDA1 ok: worker captures {}x{}", s.full_w, s.full_h),
+        );
     }
-    log_to_file(
-        log,
-        &format!("[rs] DDA1 ok: worker captures {}x{}", s.full_w, s.full_h),
-    );
 
     // ---- GRAY (reverse luminance channel for FG interface protection) -----
     let gray_w = s.flow_w.max(2);
@@ -1085,6 +1378,26 @@ fn run_session(
     let mut last_fg_logged = 0u32;
     let mut ui_detector = UiDetector::new();
     let mut last_ui_rects: Option<Vec<[u16; 4]>> = Some(Vec::new());
+    let mut last_window_check = Instant::now();
+    // Compare future size changes against the window's frame size we started
+    // with (DWM extended bounds). WGC can report a slightly different size on
+    // Windows 10 (it includes the invisible resize border); comparing against
+    // s.full_w there would rebuild the pipeline forever.
+    let mut last_window_frame: (u32, u32) = if window_hwnd != 0 {
+        let hw = window_hwnd as usize as windows_sys::Win32::Foundation::HWND;
+        winutil::window_frame_rect(hw)
+            .map(|(_, _, w, h)| (w.max(0) as u32, h.max(0) as u32))
+            .unwrap_or((s.full_w, s.full_h))
+    } else {
+        (s.full_w, s.full_h)
+    };
+    let mut resize_pending: Option<(Instant, u32, u32)> = None;
+    let mut follow_check_at = Instant::now();
+    let mut follow_candidate: isize = 0;
+    let mut follow_since: Option<Instant> = None;
+    let mut follow_last_switch = Instant::now()
+        .checked_sub(Duration::from_secs(20))
+        .unwrap_or_else(Instant::now);
 
     loop {
         match drain_commands(rx, state, cfg, log) {
@@ -1100,6 +1413,124 @@ fn run_session(
             (st.settings.clone(), st.status.fg_error_seq)
         };
         let (cur_settings, fg_err_seq) = cur;
+
+        // ---- Single-window monitoring: closed window, resize, focus follow --
+        if window_hwnd != 0 {
+            let win_hw = window_hwnd as usize as windows_sys::Win32::Foundation::HWND;
+            if last_window_check.elapsed() >= Duration::from_millis(500) {
+                last_window_check = Instant::now();
+                if !winutil::is_window(win_hw) || !winutil::is_capturable_hwnd(win_hw) {
+                    log_to_file(
+                        log,
+                        "[rs] captured window closed - back to fullscreen",
+                    );
+                    if let Ok(mut st) = state.lock() {
+                        clear_window_target(&mut st);
+                    }
+                    return Ok(Flow::Restart);
+                }
+                if !winutil::is_iconic(win_hw) {
+                    if let Some((_, _, w, h)) = winutil::window_frame_rect(win_hw) {
+                        let sized = w >= 64 && h >= 64;
+                        let differs = (w - last_window_frame.0 as i32).abs() > 2
+                            || (h - last_window_frame.1 as i32).abs() > 2;
+                        if sized && differs {
+                            let wu = w as u32;
+                            let hu = h as u32;
+                            match resize_pending {
+                                Some((t0, pw, ph))
+                                    if pw.abs_diff(wu) <= 2
+                                        && ph.abs_diff(hu) <= 2
+                                        && t0.elapsed() >= Duration::from_millis(500) =>
+                                {
+                                    log_to_file(
+                                        log,
+                                        &format!(
+                                            "[rs] window resized to {}x{} - rebuilding session",
+                                            w, h
+                                        ),
+                                    );
+                                    last_window_frame = (wu, hu);
+                                    if let Ok(mut st) = state.lock() {
+                                        st.window_w = wu;
+                                        st.window_h = hu;
+                                    }
+                                    return Ok(Flow::Restart);
+                                }
+                                Some((t0, pw, ph))
+                                    if pw.abs_diff(wu) <= 2
+                                        && ph.abs_diff(hu) <= 2 =>
+                                {
+                                    // keep waiting for the resize to settle past 0.5s
+                                    if t0.elapsed() > Duration::from_secs(3) {
+                                        resize_pending = Some((Instant::now(), wu, hu));
+                                    }
+                                }
+                                _ => {
+                                    resize_pending = Some((Instant::now(), wu, hu));
+                                }
+                            }
+                        } else {
+                            resize_pending = None;
+                        }
+                    }
+                } else {
+                    resize_pending = None;
+                }
+            }
+            if cur_settings.window_follow && follow_check_at.elapsed() >= Duration::from_millis(250) {
+                follow_check_at = Instant::now();
+                let menu_open = state.lock().map(|st| st.menu_open).unwrap_or(false);
+                if menu_open {
+                    follow_candidate = 0;
+                    follow_since = None;
+                } else {
+                    let fg = winutil::foreign_foreground();
+                    let valid = !fg.is_null() && winutil::follow_target_valid(fg, win_hw);
+                    let fg_i = fg as isize;
+                    if !valid {
+                        follow_candidate = 0;
+                        follow_since = None;
+                    } else if fg_i != follow_candidate {
+                        follow_candidate = fg_i;
+                        follow_since = Some(Instant::now());
+                    } else if let Some(t0) = follow_since {
+                        if t0.elapsed() >= Duration::from_millis(2500) {
+                            if follow_last_switch.elapsed() >= Duration::from_secs(8) {
+                                let title = winutil::window_title(fg);
+                                log_to_file(
+                                    log,
+                                    &format!(
+                                        "[main] follow: 0x{:x} kept the focus 2.5 s - capturing it ({})",
+                                        fg as usize, title
+                                    ),
+                                );
+                                if let Ok(mut st) = state.lock() {
+                                    winutil::set_borderless(win_hw, false);
+                                    st.status.borderless = false;
+                                    st.window_hwnd = fg as usize as u64;
+                                    st.window_title = if title.trim().is_empty() {
+                                        "Window mode".into()
+                                    } else {
+                                        title
+                                    };
+                                    st.window_w = 0;
+                                    st.window_h = 0;
+                                    st.status.window_active = true;
+                                    st.status.window_hwnd = st.window_hwnd;
+                                    st.status.window_title = st.window_title.clone();
+                                }
+                                follow_last_switch = Instant::now();
+                                return Ok(Flow::Restart);
+                            } else {
+                                follow_candidate = 0;
+                                follow_since = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Lens / colour changes go to the worker between frames.
         let lsig = lens_signature(&cur_settings);
@@ -1149,11 +1580,11 @@ fn run_session(
             .unwrap_or(sig_now);
         if sig_now != active_sig {
             let resize = pack_resize(
-                cur_settings.work_w,
-                cur_settings.work_h,
+                s.work_w,
+                s.work_h,
                 8,
-                cur_settings.full_w,
-                cur_settings.full_h,
+                s.full_w,
+                s.full_h,
                 cur_settings.nr_small,
                 cur_settings.nr_direct,
                 cur_settings.nr_passes,
@@ -1470,8 +1901,8 @@ pub fn spawn_engine(
                 }
             }
         }
-        // Final cleanup: the worker is local to run_session; if we returned Quit
-        // it was already shut down below.
+        // Final cleanup: restore any borderless captured window and log.
+        winutil::restore_all_borderless();
         log_to_file(&log, "[rs] engine exiting");
     })
 }

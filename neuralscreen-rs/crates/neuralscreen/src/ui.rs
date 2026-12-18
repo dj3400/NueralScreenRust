@@ -444,12 +444,18 @@ enum HKind {
         key_text: String,
         capturing: bool,
     },
+    WindowRow {
+        title: String,
+        size: String,
+        selected: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Main,
     Settings,
+    Windows,
 }
 
 #[derive(Clone)]
@@ -859,6 +865,7 @@ fn layout_main(
     page: Page,
     settings_tab: usize,
     capturing: Option<&str>,
+    windows: &[winutil::WindowInfo],
 ) -> Layout {
     let pad = gfx.u(PAD);
     let label_h = gfx.u(LABEL_H);
@@ -906,7 +913,7 @@ fn layout_main(
     let iw = gfx.u(ICON_W);
     let igap = gfx.u(8);
     let iy = gfx.u(TITLE_H) / 2 - iw / 2;
-    let order: &[&str] = if page == Page::Settings {
+    let order: &[&str] = if matches!(page, Page::Settings | Page::Windows) {
         &["x", "min"]
     } else {
         &["x", "min", "mini", "gear", "help"]
@@ -935,6 +942,22 @@ fn layout_main(
             inner_w,
             pad,
         );
+        return finish_layout(
+            lay,
+            w,
+            inner_w,
+            pad,
+            ctrl_h,
+            screen_w,
+            screen_h,
+            scroll_in,
+            open_choice,
+            opt_scroll_in,
+            opt_index_in,
+        );
+    }
+    if page == Page::Windows {
+        layout_windows(&mut lay, cy, windows, status, inner_w, pad);
         return finish_layout(
             lay,
             w,
@@ -1443,7 +1466,12 @@ fn layout_main(
 
     // ---- Source and comparison fold --------------------------------------
     let split_val = settings.split;
-    let mut src_bits = vec!["Fullscreen".to_string()];
+    let in_window = status.window_active || status.window_hwnd != 0;
+    let mut src_bits = vec![if in_window {
+        "Window mode".to_string()
+    } else {
+        "Fullscreen".to_string()
+    }];
     if split_val > 0.0 {
         src_bits.push(format!("{}%", (split_val * 100.0).round() as i32));
     }
@@ -1451,11 +1479,54 @@ fn layout_main(
         lay.segmented(
             "source",
             "",
-            "fullscreen",
+            if in_window { "window" } else { "fullscreen" },
             &["fullscreen", "window"],
             &["Fullscreen", "Window mode"],
             Some(act_h),
         );
+        if in_window {
+            let title = if status.window_title.trim().is_empty() {
+                "Window mode".to_string()
+            } else {
+                status.window_title.clone()
+            };
+            let work = if status.window_work.trim().is_empty() {
+                settings.work_size_text()
+            } else {
+                status.window_work.clone()
+            };
+            let now_r = R::new(pad, lay.cy, inner_w, ctrl_h);
+            lay.items.push(Item {
+                key: "source_now".into(),
+                rect: now_r,
+                hit: Some(now_r),
+                kind: HKind::Info {
+                    label: title,
+                    value: work,
+                    cell: false,
+                },
+            });
+            lay.cy += ctrl_h + gfx.u(8);
+            let bl_label = if status.borderless {
+                "Restore the frame"
+            } else {
+                "Borderless, full monitor"
+            };
+            let bl_r = R::new(pad, lay.cy, inner_w, ctrl_h);
+            lay.button(
+                "borderless",
+                bl_label,
+                bl_r,
+                false,
+                false,
+                None,
+                None,
+                false,
+                false,
+                false,
+            );
+            lay.cy += ctrl_h + gfx.u(10);
+        }
         lay.slider(
             "split",
             0.0,
@@ -1547,6 +1618,90 @@ fn layout_main(
         opt_scroll_in,
         opt_index_in,
     )
+}
+
+fn layout_windows(
+    lay: &mut Lay,
+    cy_in: i32,
+    windows: &[winutil::WindowInfo],
+    status: &Status,
+    inner_w: i32,
+    pad: i32,
+) {
+    lay.cy = cy_in;
+    lay.section("Windows");
+    if windows.is_empty() {
+        let r = R::new(pad, lay.cy, inner_w, lay.u(ACTION_H));
+        lay.items.push(Item {
+            key: "no_windows".into(),
+            rect: r,
+            hit: None,
+            kind: HKind::Button {
+                label: "No windows".into(),
+                filled: false,
+                flat: false,
+                pair: None,
+                icon: None,
+                small: false,
+                segment: false,
+                disabled: true,
+            },
+        });
+        lay.cy += lay.u(ACTION_H) + lay.u(PAD);
+    } else {
+        let row_h = lay.u(CTRL_H) + lay.u(8);
+        for w in windows {
+            let r = R::new(pad, lay.cy, inner_w, row_h);
+            let size = if w.w > 0 && w.h > 0 {
+                format!("{}x{}", w.w, w.h)
+            } else {
+                String::new()
+            };
+            lay.items.push(Item {
+                key: format!("window_row:{}", w.hwnd),
+                rect: r,
+                hit: Some(r),
+                kind: HKind::WindowRow {
+                    title: w.title.clone(),
+                    size,
+                    selected: status.window_active && status.window_hwnd == w.hwnd,
+                },
+            });
+            lay.cy += row_h + lay.u(4);
+        }
+        lay.cy += lay.u(4);
+    }
+    lay.cy += lay.u(6);
+    lay.rule_rel = R::new(pad, lay.cy, inner_w, 1);
+    lay.cy += lay.u(14);
+    let bgap = lay.u(8);
+    let bw = (inner_w - bgap) / 2;
+    let bh = lay.u(ACTION_H);
+    let back_r = R::new(pad, lay.cy, bw, bh);
+    lay.items.push(Item {
+        key: "back".into(),
+        rect: back_r,
+        hit: Some(back_r),
+        kind: HKind::Action {
+            label: "Back".into(),
+            danger: false,
+            square: false,
+            square_danger: false,
+        },
+    });
+    let ref_r = R::new(pad + bw + bgap, lay.cy, inner_w - bw - bgap, bh);
+    lay.items.push(Item {
+        key: "refresh_windows".into(),
+        rect: ref_r,
+        hit: Some(ref_r),
+        kind: HKind::Action {
+            label: "Refresh list".into(),
+            danger: false,
+            square: false,
+            square_danger: false,
+        },
+    });
+    lay.cy += bh + lay.u(PAD);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3879,6 +4034,64 @@ fn draw_item(
             );
         }
         HKind::Icon { .. } => {}
+        HKind::WindowRow {
+            title,
+            size,
+            selected,
+        } => {
+            let radius = gfx.u(RADIUS / 2.0);
+            let fill = if *selected || hot {
+                pal.surface
+            } else {
+                pal.bg
+            };
+            pr_rect(p, &it.rect, radius, fill);
+            let edge = if *selected {
+                pal.accent
+            } else if hot {
+                pal.focus
+            } else {
+                pal.border
+            };
+            pr_stroke(p, &it.rect, radius, gfx.u(1) as f32, edge);
+            let padx = gfx.u(12);
+            let size_w = if size.is_empty() {
+                0
+            } else {
+                gfx.measure(size, small, false) + padx
+            };
+            let txt = clip_text(
+                gfx,
+                title,
+                font,
+                false,
+                (it.rect.w - 2 * padx - size_w).max(10),
+            );
+            ptext(
+                p,
+                gfx,
+                &txt,
+                (it.rect.x + padx) as f32,
+                it.rect.cy() as f32,
+                font,
+                false,
+                pal.text,
+                Align2::LEFT_CENTER,
+            );
+            if !size.is_empty() {
+                ptext(
+                    p,
+                    gfx,
+                    size,
+                    (it.rect.right() - padx) as f32,
+                    it.rect.cy() as f32,
+                    small,
+                    true,
+                    pal.muted,
+                    Align2::RIGHT_CENTER,
+                );
+            }
+        }
         HKind::Info { label, value, cell } => {
             let has_label = !label.is_empty();
             let label_floor = if !value.is_empty() && has_label {
@@ -4296,6 +4509,8 @@ pub struct UiApp {
     shown_once: bool,
     z_tick: u32,
     last_z: &'static str,
+    window_list: Vec<winutil::WindowInfo>,
+    minimized_hidden: bool,
 }
 
 impl UiApp {
@@ -4330,6 +4545,8 @@ impl UiApp {
             shown_once: false,
             z_tick: 0,
             last_z: "",
+            window_list: Vec::new(),
+            minimized_hidden: false,
         };
         // Prepare the window before its first frame: layered + chroma key,
         // hidden from capture, empty region and hidden so a blank full-screen
@@ -4389,6 +4606,26 @@ impl UiApp {
             .push((text, Instant::now() + Duration::from_millis(4200)));
     }
 
+    fn window_active(&self) -> bool {
+        self.state
+            .lock()
+            .map(|st| st.window_hwnd != 0 || st.status.window_active)
+            .unwrap_or(false)
+    }
+
+    fn open_windows_page(&mut self) {
+        self.page = Page::Windows;
+        self.scroll = 0;
+        self.open_choice = None;
+        self.capturing = None;
+        self.window_list = winutil::list_capturable_windows();
+    }
+
+    fn refresh_windows(&mut self) {
+        self.window_list = winutil::list_capturable_windows();
+        self.scroll = 0;
+    }
+
     fn apply_hotkeys(&self) {
         crate::hotkeys::update_bindings(&self.settings.hotkeys, self.settings.hotkeys_enabled);
     }
@@ -4433,6 +4670,8 @@ impl UiApp {
         ctx: &egui::Context,
         menu_open: bool,
         panel: R,
+        window_active: bool,
+        window_hwnd: u64,
     ) {
         if self.hwnd == 0 {
             let h = winutil::find_window_by_title(WINDOW_TITLE);
@@ -4444,6 +4683,28 @@ impl UiApp {
             return;
         }
         let hwnd = self.hwnd as *mut std::ffi::c_void;
+        // In single-window mode the overlay is not hidden from capture and it
+        // hides itself while the captured window is minimised (unless the
+        // menu is open, so the user can still pick another window).
+        winutil::set_overlay_hidden_from_capture(!window_active);
+        if window_active && window_hwnd != 0 {
+            let target = window_hwnd as usize as *mut std::ffi::c_void;
+            let iconic = winutil::is_iconic(target);
+            if iconic && !menu_open {
+                if !self.minimized_hidden {
+                    winutil::hide_overlay_window(hwnd);
+                    self.minimized_hidden = true;
+                }
+                return;
+            }
+            if self.minimized_hidden {
+                winutil::show_overlay_window(hwnd);
+                self.minimized_hidden = false;
+            }
+        } else if self.minimized_hidden {
+            winutil::show_overlay_window(hwnd);
+            self.minimized_hidden = false;
+        }
         let passthrough = !menu_open;
         winutil::configure_overlay_window(hwnd, passthrough);
         let transition = self.last_passthrough != Some(passthrough);
@@ -4892,7 +5153,11 @@ impl UiApp {
                     }
                     "source" => {
                         if value == "window" {
-                            self.notify("Window mode is not available in the Rust build");
+                            self.open_windows_page();
+                        } else if self.window_active() {
+                            let _ = self.tx.send(EngineCommand::WindowFullscreen);
+                        } else {
+                            self.notify("Fullscreen is already active");
                         }
                     }
                     "screenshot_format" => {
@@ -5024,6 +5289,9 @@ impl UiApp {
                                 self.rename_text = self.settings.profile.clone();
                             }
                         }
+                        "borderless" => {
+                            let _ = self.tx.send(EngineCommand::ToggleBorderless);
+                        }
                         "screenshot" => {
                             self.notify("Screenshot is not available in the Rust build yet");
                         }
@@ -5130,9 +5398,27 @@ impl UiApp {
                     self.scroll = 0;
                     self.open_choice = None;
                     self.capturing = None;
+                } else if key == "refresh_windows" {
+                    self.refresh_windows();
                 }
             }
-            HKind::Info { .. } => {}
+            HKind::Info { .. } => {
+                if key == "source_now" {
+                    self.open_windows_page();
+                }
+            }
+            HKind::WindowRow { .. } => {
+                if let Some(h) = key
+                    .strip_prefix("window_row:")
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    let _ = self.tx.send(EngineCommand::SelectWindow(h));
+                    self.page = Page::Main;
+                    self.scroll = 0;
+                    self.open_choice = None;
+                    self.capturing = None;
+                }
+            }
         }
         let _ = (px, py);
     }
@@ -5532,6 +5818,7 @@ impl eframe::App for UiApp {
                     app.page,
                     app.settings_tab,
                     app.capturing.as_deref(),
+                    &app.window_list,
                 )
             };
             (lay, g, palette(&app.settings.theme))
@@ -5617,6 +5904,21 @@ impl eframe::App for UiApp {
         }
 
         // Paint.
+        let hover_win_rect = if menu_open && self.page == Page::Windows {
+            match &hover2 {
+                Hover::Item(i) => lay2
+                    .items
+                    .get(*i)
+                    .and_then(|it| it.key.strip_prefix("window_row:"))
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .and_then(|h| self.window_list.iter().find(|w| w.hwnd == h))
+                    .map(|w| w.rect),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let ppp = ctx.pixels_per_point();
         let mut visible: Option<R> = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
@@ -5637,6 +5939,20 @@ impl eframe::App for UiApp {
                         matches!(self.drag, Drag::Height { .. }),
                         matches!(self.drag, Drag::Scroll { .. }),
                     );
+                    if let Some((wx, wy, ww, wh)) = hover_win_rect {
+                        if ww > 0 && wh > 0 {
+                            let rr = Rect::from_min_size(
+                                Pos2::new(wx as f32 / ppp, wy as f32 / ppp),
+                                Vec2::new(ww as f32 / ppp, wh as f32 / ppp),
+                            );
+                            p.rect_stroke(
+                                rr,
+                                egui::CornerRadius::ZERO,
+                                Stroke::new(2.0, pal2.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
+                    }
                     visible = Some(lay2.panel);
                 } else if let Some(br) = draw_badge(
                     &p,
@@ -5667,7 +5983,13 @@ impl eframe::App for UiApp {
             });
 
         let panel_rect = if menu_open { lay2.panel } else { R::new(0, 0, 1, 1) };
-        self.handle_window(ctx, menu_open, panel_rect);
+        self.handle_window(
+            ctx,
+            menu_open,
+            panel_rect,
+            status.window_active,
+            status.window_hwnd,
+        );
         // The overlay stays a full-screen layered window cut out by the
         // magenta colour key (exactly like the original Python HUD). Do NOT
         // use SetWindowRgn here: resizing the region of this topmost full
@@ -5676,7 +5998,7 @@ impl eframe::App for UiApp {
         // worker's picture. Click-through is handled by the colour key,
         // WS_EX_TRANSPARENT when closed and HTTRANSPARENT outside the panel.
         let _ = visible;
-        if !self.shown_once && self.hwnd != 0 {
+        if !self.minimized_hidden && !self.shown_once && self.hwnd != 0 {
             winutil::show_overlay_window(self.hwnd as *mut std::ffi::c_void);
             self.shown_once = true;
         }

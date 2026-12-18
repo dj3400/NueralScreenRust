@@ -120,6 +120,10 @@ fn main() {
         menu_toggle_seq: 0,
         settings_rev: 0,
         quit: false,
+        window_hwnd: 0,
+        window_title: String::new(),
+        window_w: 0,
+        window_h: 0,
     }));
 
     let (tx, rx) = mpsc::channel::<EngineCommand>();

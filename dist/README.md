@@ -61,7 +61,7 @@ automatically for its `native\` folder and config.
 | `Num2` | Show/hide menu (menu is interactive; outside the panel clicks pass through) |
 | `Num3` | Screenshot (not available in this frontend yet) |
 | `Num4` / `Num6` | Processing resolution down / up (persisted, restarts worker) |
-| `Num5` | One-window mode (not available in this frontend yet) |
+| `Num5` | One-window mode: capture the window under the cursor (or focused window); press again for fullscreen |
 | `Num7` | Toggle DLSS Frame Generation on/off |
 | `Num8` | Toggle Camera on/off |
 | `Numplus` / `Numminus` | NR passes up / down |
@@ -102,14 +102,20 @@ off.
 - **Camera** fold: Fisheye, field of view, webcam noise, vignette, chromatic
   aberration, small sensor, soft corners (sent live via `LENS`/`LNAK`).
 - **Colour** fold: saturation, exposure, contrast, warmth, tint (sent via `LENS`).
-- **Source and comparison** fold: Fullscreen/Window mode, Before/after wipe
-  (`split` flag in `FRM1`).
+- **Source and comparison** fold: Fullscreen/Window mode segmented control.
+  Window mode opens the window picker (title-sorted list, Refresh list, hover
+  outlines the real window frame); while a window is captured the fold also
+  shows its title and processing resolution (click to pick another window) and
+  a **Borderless, full monitor** / **Restore the frame** button. Before/after
+  wipe (`split` flag in `FRM1`).
 - **Action strip**: Screenshot, Record, Convert (visual parity; see limitations).
 - **Footer**: Quit and unload from memory (danger action).
 - **Gear → Settings page** (faithful to the original four-tab settings screen,
   with the `min`/`x` header icons and `Back` footer):
   - **Capture**: monitor chooser (enumerated with `EnumDisplayMonitors`), GPU
-    readout, HDR compatibility, Follow the focused window, Motion estimation
+    readout, HDR compatibility, Follow the focused window (implemented for
+    window mode: a foreign focused window kept for 2.5 s is captured after an
+    8 s minimum gap, games and shell windows excluded), Motion estimation
     (NVOFA/CPU DIS), Screenshot saving/format, screenshot folder picker.
   - **Media**: recording folder picker + folder system dialog, Record on the GPU,
     Record audio, recording codec, Spout2 output, Recording indicator, Frame
@@ -133,6 +139,39 @@ off.
   layout, alongside the visible draggable scrollbar. Fold state, scale, offsets,
   theme, language, hotkey overrides, settings-page options and lens/colour
   settings persist in `config.json`.
+
+### Window mode (single-window capture)
+
+- Press **Num5** over a window (or focus it and press Num5 while the cursor is
+  on the desktop) to capture just that window; **Source → Window mode** opens
+  the picker. Selecting a window sends `WGCW` to the worker, which switches the
+  capture channel from Desktop Duplication (`DDA1`) to Windows Graphics Capture
+  for the window's DWM extended frame size. The real capture size returned by
+  the worker in `WGAK` is authoritative and rebuilds the session if it differs.
+- The picker is sorted by title, includes minimised windows (restored when
+  picked), excludes our own/worker windows, desktop layers and owned/tool/cloaked
+  windows, and has **Back** / **Refresh list** buttons. Hovering a row draws the
+  real window's outer rectangle over the desktop.
+- While active, the Source fold shows the captured window's title and processing
+  resolution (click that row to pick another window) plus **Borderless, full
+  monitor** / **Restore the frame**. Borderless saves the original style,
+  rectangle and maximised state and restores them on toggle-off, when switching
+  targets, and on quit/engine exit.
+- Resizing the captured window (more than 2 px, held for 0.5 s) rebuilds the
+  worker session at the new frame size. Closing the window, WGC refusal or a
+  frame below 64 px returns to fullscreen automatically. While the target is
+  minimised, worker capture goes quiet and the overlay hides unless the menu is
+  open.
+- With **Follow the focused window** enabled (Settings → Capture), a valid
+  foreign window held in the foreground for 2.5 s becomes the new target after
+  an 8 s minimum interval (menu must be closed).
+- In window mode the overlay is **not** excluded from capture, so the HUD is
+  part of the captured window's output; in fullscreen mode the affinity stays
+  `WDA_EXCLUDEFROMCAPTURE`.
+- Logs: `[rs] window mode on: 'title' (0xHWND) WxH`, `[wgc] capturing window ...`,
+  `[rs] WGCW ok: WxH (single window 'title')`, `[rs] window resized ...`,
+  `[rs] captured window closed - back to fullscreen`, and
+  `[main] follow: 0x... kept the focus 2.5 s - capturing it (...)`.
 
 ### Command line
 
@@ -278,6 +317,13 @@ here (RTX 3090).
   persisted (`above_normal` applied to the UI and worker), and rebinding the
   NR toggle hotkey to `F10` — the new key persisted in `config.json` and toggled
   NR (`[rs] NR toggled OFF/ON`) while the overlay was not foreground.
+- **Window mode**: pressing `Num5` over a window switched the worker from `DDA1`
+  to `WGCW` (`[wgc] capturing window ...`, `[rs] WGCW ok: 1920x1080 (single
+  window ...)`), frames kept arriving, and pressing `Num5` again returned to
+  fullscreen `DDA1`. The Source → Window mode picker rendered the title-sorted
+  window list with frame sizes and Back/Refresh buttons; the list/select/borderless
+  paths use the same `select_window_target`/`set_borderless` routines as the
+  hotkey path.
 
 ## Rust rewrite structure
 
@@ -292,7 +338,7 @@ neuralscreen-rs/
                                   all settings-page keys (capture, media, hotkeys,
                                   program/appearance)
     src/protocol.rs               worker binary protocol pack/unpack (FRM1/OUT1,
-                                  RNSZ/PPRM/LENS/GRAY/UIRC)
+                                  RNSZ/PPRM/LENS/GRAY/UIRC, WGCW/WGAK)
     src/engine.rs                 worker spawn, DLL injection, handshake, frame loop,
                                   RNSZ/PPRM/LENS/GRAY/UIRC live updates, split flag,
                                   FG match-display chooser, FG auto-off, stderr parser
@@ -304,7 +350,8 @@ neuralscreen-rs/
                                   (IBM Plex fonts, themes, layout, input, alerts)
     src/taskbar.rs                taskbar helper window + system tray icon/menu
     src/winutil.rs                DLL injection, job object, layered chroma-key
-                                  overlay window, WndProc hit-testing, z-guard
+                                  overlay window, WndProc hit-testing, z-guard,
+                                  window enumeration/focus helpers, borderless frame
     src/hotkeys.rs                global hotkeys, remappable bindings + polling fallback
 ```
 
@@ -338,13 +385,15 @@ This rewrite focuses on the core NR + Frame Generation pipeline, the RTX 20–50
 FG fix and a faithful main overlay menu. The following original features are not
 implemented yet in this frontend:
 
-- recording, screenshots, file conversion, one-window mode, Spout output, HDR
-  capture and audio recording: the **Settings page is implemented and every
-  option is editable and persisted**, and live options (theme, frame counter,
-  notifications, process priority, autostart, hotkeys/rebinding, tray flags) are
-  applied; the capture/encode worker backends for Recording, Screenshot,
-  Convert, Spout, HDR and window-follow still give an alert instead of encoding.
-  The taskbar/tray helper IS implemented;
+- recording, screenshots, file conversion, Spout output, HDR capture and audio
+  recording: the **Settings page is implemented and every option is editable
+  and persisted**, and live options (theme, frame counter, notifications,
+  process priority, autostart, hotkeys/rebinding, tray flags) are applied; the
+  capture/encode worker backends for Recording, Screenshot, Convert, Spout, HDR
+  and audio recording still give an alert instead of encoding. **One-window
+  mode (WGCW single-window capture), the window picker, borderless full-monitor
+  toggle and follow-focused-window ARE implemented.** The taskbar/tray helper
+  IS implemented;
 - the Python frontend's full 12-language i18n: the Language selector persists
   all 12 choices, but the overlay strings are currently English only;
 - CPU/shared-memory pixel path (`capture_in_worker: false` or

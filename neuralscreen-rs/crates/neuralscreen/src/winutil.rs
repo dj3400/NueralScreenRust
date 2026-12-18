@@ -1,20 +1,24 @@
 //! Small Win32 helpers: remote DLL injection into the worker and overlay
 //! window styles (click-through HUD, hidden from screen capture).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, SetWindowsHookExW, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_MOUSEWHEEL,
 };
-use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, GetWindowRgnBox,
-    ScreenToClient, SetWindowRgn, HDC, HMONITOR, MONITORINFOEXW, SIMPLEREGION,
+    MonitorFromWindow, ScreenToClient, SetWindowRgn, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    SIMPLEREGION,
 };
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED,
@@ -45,14 +49,17 @@ use windows_sys::Win32::UI::Shell::{
     BROWSEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, FindWindowW, GetShellWindow, GetSystemMetrics, GetTopWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
-    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE, GW_HWNDNEXT, HTTRANSPARENT, HWND_TOPMOST,
-    LWA_ALPHA, LWA_COLORKEY, MA_NOACTIVATE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDPROC, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    DefWindowProcW, EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetShellWindow, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWLP_WNDPROC,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA,
+    LWA_COLORKEY, MA_NOACTIVATE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 static PASSTHROUGH: AtomicBool = AtomicBool::new(true);
@@ -68,6 +75,9 @@ static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static WHEEL_HOOK: AtomicIsize = AtomicIsize::new(0);
 static HOTKEY_DOWN: AtomicU32 = AtomicU32::new(0);
+static WORKER_PID: AtomicU32 = AtomicU32::new(0);
+static HIDE_OVERLAY_FROM_CAPTURE: AtomicBool = AtomicBool::new(true);
+static APPLIED_AFFINITY: AtomicU32 = AtomicU32::new(0xFFFF_FFFF);
 
 /// Chroma key painted behind the UI. Pixels exactly this colour are cut out
 /// of the layered window, just like the original Python HUD (magenta key).
@@ -227,13 +237,34 @@ pub fn configure_overlay_window(hwnd: HWND, passthrough: bool) {
                 LWA_COLORKEY | LWA_ALPHA,
             );
         }
-        if first || style_changed {
-            // Never let screen capture (including the worker's Desktop
-            // Duplication) see the overlay: WDA_EXCLUDEFROMCAPTURE = 0x11.
-            // The env override exists only for UI screenshots while debugging.
-            let affinity = if capture_allowed() { 0 } else { 0x11 };
-            let _ = SetWindowDisplayAffinity(hwnd, affinity);
+        let _ = (first, style_changed);
+        apply_overlay_affinity(hwnd);
+    }
+}
+
+fn apply_overlay_affinity(hwnd: HWND) {
+    // In fullscreen mode the HUD is hidden from screen capture so tools (and
+    // the worker's Desktop Duplication) do not see it. In single-window mode
+    // the HUD is allowed to be captured, just like the original app.
+    let desired = if capture_allowed() || !HIDE_OVERLAY_FROM_CAPTURE.load(Ordering::Relaxed) {
+        0u32
+    } else {
+        0x11u32 // WDA_EXCLUDEFROMCAPTURE
+    };
+    if APPLIED_AFFINITY.swap(desired, Ordering::Relaxed) != desired {
+        unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd, desired);
         }
+    }
+}
+
+/// Toggle whether the overlay is excluded from screen capture (fullscreen
+/// mode hides it; single-window mode lets it be seen).
+pub fn set_overlay_hidden_from_capture(hide: bool) {
+    HIDE_OVERLAY_FROM_CAPTURE.store(hide, Ordering::Relaxed);
+    let hwnd = OVERLAY_HWND.load(Ordering::Relaxed) as HWND;
+    if !hwnd.is_null() {
+        apply_overlay_affinity(hwnd);
     }
 }
 
@@ -863,4 +894,481 @@ pub fn poll_hotkey_key() -> Option<CapturedKey> {
             Some(CapturedKey::Binding(parts.join("+")))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Single-window mode helpers: window enumeration, frame bounds, focus follow
+// and borderless toggling (ports of app/winapi.py, borderless.py,
+// window_follow.py).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct WindowInfo {
+    pub hwnd: u64,
+    pub title: String,
+    pub w: i32,
+    pub h: i32,
+    pub rect: (i32, i32, i32, i32),
+}
+
+pub fn set_worker_pid(pid: u32) {
+    WORKER_PID.store(pid, Ordering::Relaxed);
+}
+
+fn hwnd_pid(hwnd: HWND) -> u32 {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    pid
+}
+
+pub fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+pub fn window_title(hwnd: HWND) -> String {
+    if hwnd.is_null() {
+        return String::new();
+    }
+    let n = unsafe { GetWindowTextLengthW(hwnd) };
+    if n <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (n + 2) as usize];
+    let got = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if got <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..got as usize])
+}
+
+fn is_desktop_class(hwnd: HWND) -> bool {
+    let c = class_name(hwnd);
+    matches!(c.as_str(), "Progman" | "WorkerW")
+}
+
+fn own_or_worker_window(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return true;
+    }
+    let pid = hwnd_pid(hwnd);
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return true;
+    }
+    let wp = WORKER_PID.load(Ordering::Relaxed);
+    if wp != 0 && pid == wp {
+        return true;
+    }
+    let present = find_present_window();
+    if !present.is_null() && present == hwnd {
+        return true;
+    }
+    let c = class_name(hwnd);
+    c == "NeuralScreenPresent"
+}
+
+pub fn is_iconic(hwnd: HWND) -> bool {
+    !hwnd.is_null() && unsafe { IsIconic(hwnd) != 0 }
+}
+
+pub fn is_window(hwnd: HWND) -> bool {
+    !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 }
+}
+
+pub fn restore_window(hwnd: HWND) {
+    if is_iconic(hwnd) {
+        unsafe {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+}
+
+/// DWM extended frame bounds (falls back to GetWindowRect): (x, y, w, h).
+pub fn window_frame_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    if hwnd.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            &mut r as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        );
+        let ok = hr == 0 && r.right > r.left && r.bottom > r.top;
+        if !ok {
+            if GetWindowRect(hwnd, &mut r) == 0 {
+                return None;
+            }
+        }
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some((r.left, r.top, w, h))
+    }
+}
+
+pub fn window_monitor_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, 2); // MONITOR_DEFAULTTONEAREST
+        if hmon.is_null() {
+            let virt = virtual_screen();
+            return virt;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            let r = mi.rcMonitor;
+            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        } else {
+            virtual_screen()
+        }
+    }
+}
+
+pub fn process_base_name(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let h = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if h.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = windows_sys::Win32::System::Threading::QueryFullProcessImageNameW(
+            h,
+            0,
+            buf.as_mut_ptr(),
+            &mut len,
+        );
+        CloseHandle(h);
+        if ok == 0 || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&full)
+            .to_lowercase()
+    }
+}
+
+fn is_owned_tool_or_cloaked(hwnd: HWND) -> bool {
+    unsafe {
+        if !GetWindow(hwnd, GW_OWNER).is_null() {
+            return true;
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_TOOLWINDOW as u32) != 0 {
+            return true;
+        }
+        is_cloaked(hwnd)
+    }
+}
+
+fn is_capture_target(hwnd: HWND, allow_iconic: bool) -> bool {
+    if hwnd.is_null() || !is_window(hwnd) {
+        return false;
+    }
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            return false;
+        }
+    }
+    if !allow_iconic && is_iconic(hwnd) {
+        return false;
+    }
+    if own_or_worker_window(hwnd) || is_desktop_class(hwnd) {
+        return false;
+    }
+    true
+}
+
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let out = &mut *(lparam as *mut Vec<WindowInfo>);
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    if own_or_worker_window(hwnd) || is_desktop_class(hwnd) {
+        return 1;
+    }
+    if is_owned_tool_or_cloaked(hwnd) {
+        return 1;
+    }
+    let title = window_title(hwnd);
+    if title.trim().is_empty() {
+        return 1;
+    }
+    let (x, y, w, h) = window_frame_rect(hwnd).unwrap_or((0, 0, 0, 0));
+    out.push(WindowInfo {
+        hwnd: hwnd as usize as u64,
+        title,
+        w,
+        h,
+        rect: (x, y, w, h),
+    });
+    1
+}
+
+/// All capturable top-level app windows sorted by title (minimised ones included).
+pub fn list_capturable_windows() -> Vec<WindowInfo> {
+    let mut out: Vec<WindowInfo> = Vec::new();
+    unsafe {
+        EnumWindows(Some(enum_windows_proc), &mut out as *mut _ as LPARAM);
+    }
+    out.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then(a.hwnd.cmp(&b.hwnd))
+    });
+    out
+}
+
+/// Window under the cursor (root ancestor), if it is a normal foreign window.
+pub fn window_under_cursor() -> HWND {
+    unsafe {
+        let mut pt: POINT = std::mem::zeroed();
+        if GetCursorPos(&mut pt) == 0 {
+            return std::ptr::null_mut();
+        }
+        let h = WindowFromPoint(pt);
+        if h.is_null() {
+            return std::ptr::null_mut();
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        let cand = if root.is_null() { h } else { root };
+        if is_capture_target(cand, false) {
+            cand
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Current foreground window, if it is a normal foreign window.
+pub fn foreign_foreground() -> HWND {
+    unsafe {
+        let h = GetForegroundWindow();
+        if is_capture_target(h, false) {
+            h
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+}
+
+pub fn capture_target_window() -> HWND {
+    let cur = window_under_cursor();
+    if !cur.is_null() {
+        return cur;
+    }
+    foreign_foreground()
+}
+
+/// Whether a focused window is eligible for "follow the focused window".
+pub fn follow_target_valid(hwnd: HWND, current_hwnd: HWND) -> bool {
+    if hwnd.is_null() || hwnd == current_hwnd {
+        return false;
+    }
+    if !is_capture_target(hwnd, false) {
+        return false;
+    }
+    if is_owned_tool_or_cloaked(hwnd) {
+        return false;
+    }
+    let cls = class_name(hwnd);
+    const BLOCK_CLASSES: &[&str] = &[
+        "Ghost",
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+        "ForegroundStaging",
+        "LockScreenBackstopFrame",
+    ];
+    if BLOCK_CLASSES.iter().any(|c| cls.eq_ignore_ascii_case(c)) {
+        return false;
+    }
+    let pid = hwnd_pid(hwnd);
+    let exe = process_base_name(pid);
+    const BLOCK_EXES: &[&str] = &[
+        "lockapp.exe",
+        "explorer.exe",
+        "dwm.exe",
+        "snippingtool.exe",
+        "screenclippinghost.exe",
+        "sharex.exe",
+        "lightshot.exe",
+        "greenshot.exe",
+        "searchhost.exe",
+        "startmenuexperiencehost.exe",
+        "shellexperiencehost.exe",
+    ];
+    if BLOCK_EXES.iter().any(|b| exe == *b) {
+        return false;
+    }
+    let Some((_, _, w, h)) = window_frame_rect(hwnd) else {
+        return false;
+    };
+    if w < 64 || h < 64 {
+        return false;
+    }
+    let (_, _, mw, _) = window_monitor_rect(hwnd);
+    if w > mw + 128 {
+        return false;
+    }
+    let cur_mon = window_monitor_rect(current_hwnd);
+    let new_mon = window_monitor_rect(hwnd);
+    cur_mon == new_mon
+}
+
+// ---- Borderless frame toggle ---------------------------------------------
+
+const FRAME_STYLE: isize = 0x00C0_0000 | 0x0004_0000 | 0x0008_0000 | 0x0002_0000 | 0x0001_0000;
+const FRAME_EXSTYLE: isize = 0x1 | 0x200 | 0x20000 | 0x100;
+
+#[derive(Clone, Copy)]
+struct SavedFrame {
+    style: isize,
+    exstyle: isize,
+    rect: RECT,
+    maximized: bool,
+}
+
+fn borderless_map() -> &'static Mutex<HashMap<isize, SavedFrame>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, SavedFrame>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Enable/disable the borderless full-monitor frame for a captured window.
+/// Returns the resulting state. The original style/exstyle/rect is restored
+/// when disabled or via restore_all_borderless() on exit.
+pub fn set_borderless(hwnd: HWND, on: bool) -> bool {
+    if hwnd.is_null() || !is_window(hwnd) {
+        return false;
+    }
+    let key = hwnd as usize as isize;
+    if on {
+        let mut map = match borderless_map().lock() {
+            Ok(m) => m,
+            Err(_) => return false,
+        };
+        if map.contains_key(&key) {
+            return true;
+        }
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let mut rect: RECT = std::mem::zeroed();
+            let _ = GetWindowRect(hwnd, &mut rect);
+            let maximized = IsZoomed(hwnd) != 0;
+            if maximized {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            map.insert(
+                key,
+                SavedFrame {
+                    style,
+                    exstyle,
+                    rect,
+                    maximized,
+                },
+            );
+            let (mx, my, mw, mh) = window_monitor_rect(hwnd);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !FRAME_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exstyle & !FRAME_EXSTYLE);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                mx,
+                my,
+                mw,
+                mh,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+            );
+        }
+        true
+    } else {
+        let saved = match borderless_map().lock() {
+            Ok(mut m) => m.remove(&key),
+            Err(_) => None,
+        };
+        if let Some(s) = saved {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, s.style);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, s.exstyle);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    s.rect.left,
+                    s.rect.top,
+                    s.rect.right - s.rect.left,
+                    s.rect.bottom - s.rect.top,
+                    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+                );
+                if s.maximized {
+                    ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+        }
+        false
+    }
+}
+
+pub fn is_borderless(hwnd: HWND) -> bool {
+    let key = hwnd as usize as isize;
+    borderless_map()
+        .lock()
+        .map(|m| m.contains_key(&key))
+        .unwrap_or(false)
+}
+
+/// Restore every window whose frame we made borderless (app exit / leaving
+/// window mode).
+pub fn restore_all_borderless() {
+    let items: Vec<(isize, SavedFrame)> = match borderless_map().lock() {
+        Ok(mut m) => m.drain().collect(),
+        Err(_) => return,
+    };
+    for (key, s) in items {
+        let hwnd = key as HWND;
+        if !is_window(hwnd) {
+            continue;
+        }
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, s.style);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, s.exstyle);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                s.rect.left,
+                s.rect.top,
+                s.rect.right - s.rect.left,
+                s.rect.bottom - s.rect.top,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+            );
+            if s.maximized {
+                ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+}
+
+/// True when a window can be selected for single-window capture (normal,
+/// foreign, non-desktop; minimised windows are allowed and restored on select).
+pub fn is_capturable_hwnd(hwnd: HWND) -> bool {
+    is_capture_target(hwnd, true)
 }

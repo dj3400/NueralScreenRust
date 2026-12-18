@@ -14,6 +14,8 @@ pub const WINDOW_MAGIC: u32 = 0x4F44_4E57; // 'WNDO'
 pub const WACK_MAGIC: u32 = 0x4B43_4157; // 'WACK'
 pub const DDA_MAGIC: u32 = 0x3141_4444; // 'DDA1'
 pub const DACK_MAGIC: u32 = 0x4B43_4144; // 'DACK'
+pub const WGC_MAGIC: u32 = 0x5743_4757; // 'WGCW'
+pub const WGC_ACK_MAGIC: u32 = 0x4B41_4757; // 'WGAK'
 pub const RESIZE_MAGIC: u32 = 0x5A53_4E52; // 'RNSZ'
 pub const RACK_MAGIC: u32 = 0x4B43_4152; // 'RACK'
 pub const PER_PASS_MAGIC: u32 = 0x4D52_5050; // 'PPRM'
@@ -155,6 +157,19 @@ pub fn pack_ack_cmd(magic: u32, a: u32, b: u32, pts: i64) -> Vec<u8> {
     push_u32(&mut v, b);
     push_u32(&mut v, 0);
     push_i64(&mut v, pts);
+    v
+}
+
+/// WGCW: capture one window with Windows Graphics Capture.
+/// `<4IqQ`: magic, width(0), height(0), flags(0), pts(0), hwnd. hwnd=0 stops.
+pub fn pack_wgc(hwnd: u64, pts: i64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(32);
+    push_u32(&mut v, WGC_MAGIC);
+    push_u32(&mut v, 0);
+    push_u32(&mut v, 0);
+    push_u32(&mut v, 0);
+    push_i64(&mut v, pts);
+    v.extend_from_slice(&hwnd.to_le_bytes());
     v
 }
 
@@ -328,6 +343,7 @@ pub fn msg_name(magic: u32) -> &'static str {
         MACK_MAGIC => "MACK",
         WACK_MAGIC => "WACK",
         DACK_MAGIC => "DACK",
+        WGC_ACK_MAGIC => "WGAK",
         RACK_MAGIC => "RACK",
         PER_PASS_ACK_MAGIC => "PAAP",
         LENS_ACK_MAGIC => "LNAK",
