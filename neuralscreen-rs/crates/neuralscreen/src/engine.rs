@@ -955,7 +955,7 @@ fn handle_command(
                     log_to_file(
                         log,
                         &format!(
-                            "[rs] Reflex 2 low-latency mode toggled {}",
+                            "[rs] Reflex 2 low-latency mode toggled {} (worker priority applied live; GPU queue priority on next worker start; no restart)",
                             if st.settings.reflex2 { "ON" } else { "OFF" }
                         ),
                     );

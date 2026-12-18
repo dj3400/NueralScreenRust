@@ -19,7 +19,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::mem::{size_of, transmute};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
@@ -441,7 +441,108 @@ unsafe fn install_hook() {
     log_line("nvapi64!nvapi_QueryInterface hooked; DLSS-G sm_89 PTX -> local-SM patch active (RTX 20/30)");
 }
 
+static REAL_SET_AFFINITY: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn hook_set_affinity(hwnd: *mut c_void, aff: u32) -> i32 {
+    type Fn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+    let real = REAL_SET_AFFINITY.load(Ordering::SeqCst);
+    if real == 0 {
+        return 0;
+    }
+    let f: Fn = transmute(real);
+    let force = std::env::var("NS_FG_ALLOW_CAPTURE")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if force {
+        let r = f(hwnd, 0);
+        log_line(&format!(
+            "diagnostic: SetWindowDisplayAffinity({:#x}) answered as 0 (capture allowed), ret={}",
+            aff, r
+        ));
+        r
+    } else {
+        f(hwnd, aff)
+    }
+}
+
+/// Diagnostic-only (enabled by NS_FG_ALLOW_CAPTURE=1): patch the worker's IAT
+/// entry for user32!SetWindowDisplayAffinity so the worker's overlay can be
+/// inspected by normal screen-capture tooling. Without the env var this does
+/// nothing at all.
+unsafe fn install_capture_hook() {
+    if std::env::var("NS_FG_ALLOW_CAPTURE").map(|v| v != "1").unwrap_or(true) {
+        return;
+    }
+    let base = GetModuleHandleW(std::ptr::null());
+    if base.is_null() {
+        return;
+    }
+    let b = base as *const u8;
+    let e_lfanew = *(b.add(0x3c) as *const u32) as usize;
+    let nt = b.add(e_lfanew);
+    if *(nt as *const u32) != 0x0000_4550 {
+        return;
+    }
+    let opt = nt.add(24);
+    let magic = *(opt as *const u16);
+    if magic != 0x20b {
+        return;
+    }
+    let import_rva = *(opt.add(120) as *const u32) as usize;
+    let import_size = *(opt.add(124) as *const u32) as usize;
+    if import_rva == 0 || import_size == 0 {
+        return;
+    }
+    let mut desc = b.add(import_rva);
+    loop {
+        let oft = *(desc as *const u32) as usize;
+        let name_rva = *(desc.add(12) as *const u32) as usize;
+        let ft = *(desc.add(16) as *const u32) as usize;
+        if name_rva == 0 && ft == 0 {
+            break;
+        }
+        let dll = std::ffi::CStr::from_ptr(b.add(name_rva) as *const i8)
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if dll == "user32.dll" || dll == "user32" {
+            let lookup = if oft != 0 { oft } else { ft };
+            let mut i = 0usize;
+            loop {
+                let thunk = *(b.add(lookup + i * 8) as *const u64);
+                if thunk == 0 {
+                    break;
+                }
+                if thunk & 0x8000_0000_0000_0000 == 0 {
+                    let name = b.add(thunk as usize + 2) as *const i8;
+                    if std::ffi::CStr::from_ptr(name).to_bytes() == b"SetWindowDisplayAffinity" {
+                        let slot = b.add(ft + i * 8) as *mut u64;
+                        let real = *slot as usize;
+                        REAL_SET_AFFINITY.store(real, Ordering::SeqCst);
+                        let mut old: PAGE_PROTECTION_FLAGS = 0;
+                        if VirtualProtect(
+                            slot as *const c_void,
+                            8,
+                            PAGE_EXECUTE_READWRITE,
+                            &mut old,
+                        ) != 0
+                        {
+                            *slot = hook_set_affinity as *const () as usize as u64;
+                            let mut dummy: PAGE_PROTECTION_FLAGS = 0;
+                            VirtualProtect(slot as *const c_void, 8, old, &mut dummy);
+                            log_line("diagnostic: user32!SetWindowDisplayAffinity IAT hooked");
+                        }
+                        return;
+                    }
+                }
+                i += 1;
+            }
+        }
+        desc = desc.add(20);
+    }
+}
+
 unsafe extern "system" fn install_thread(_param: *mut c_void) -> u32 {
+    install_capture_hook();
     install_hook();
     0
 }

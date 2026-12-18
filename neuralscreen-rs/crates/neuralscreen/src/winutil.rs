@@ -50,9 +50,10 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, EnumWindows, FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetShellWindow, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+    GetLayeredWindowAttributes, GetShellWindow, GetSystemMetrics, GetTopWindow, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    SetLayeredWindowAttributes, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWLP_WNDPROC,
     GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_OWNER, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA,
     LWA_COLORKEY, MA_NOACTIVATE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -69,7 +70,6 @@ static MENU_TOP: AtomicI32 = AtomicI32::new(0);
 static MENU_RIGHT: AtomicI32 = AtomicI32::new(0);
 static MENU_BOTTOM: AtomicI32 = AtomicI32::new(0);
 static DECORATED_ONCE: AtomicBool = AtomicBool::new(false);
-static LAYERED_ATTRS_SET: AtomicBool = AtomicBool::new(false);
 static CAPTURE_ALLOWED: OnceLock<bool> = OnceLock::new();
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
@@ -219,17 +219,42 @@ pub fn configure_overlay_window(hwnd: HWND, passthrough: bool) {
         } else {
             (ex & !pass) | base
         };
-        let first = !DECORATED_ONCE.swap(true, Ordering::Relaxed);
+        let _first = !DECORATED_ONCE.swap(true, Ordering::Relaxed);
         let style_changed = want != ex;
         if style_changed {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
-            LAYERED_ATTRS_SET.store(false, Ordering::Relaxed);
+            // Drop the window style cache, as the Win32 docs require after
+            // SetWindowLongPtr(GWL_EXSTYLE), so the new no-activate /
+            // click-through state is effective immediately.
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED
+                    | SWP_NOACTIVATE
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER,
+            );
         }
-        if !LAYERED_ATTRS_SET.swap(true, Ordering::Relaxed) {
-            // Magenta colour key cuts the empty background out of the layer;
-            // the window is a true WS_EX_LAYERED window so DWM composition
-            // (and the worker's Desktop Duplication) sees the transparent
-            // cutout instead of an opaque black full-screen window.
+        // Magenta colour key cuts the empty background out of the layer; the
+        // window is a true WS_EX_LAYERED window so DWM composition sees the
+        // transparent cutout instead of an opaque black full-screen window.
+        // Verify the attributes every frame and re-apply if anything (winit,
+        // DWM, a style transition) cleared or replaced them: a lost key turns
+        // the whole HUD into an opaque slab and is the black-screen failure.
+        let mut key: u32 = 0;
+        let mut alpha: u8 = 0;
+        let mut flags: u32 = 0;
+        let ok = GetLayeredWindowAttributes(hwnd, &mut key, &mut alpha, &mut flags);
+        if ok == 0
+            || key != CHROMA_KEYREF
+            || alpha != 255
+            || (flags & (LWA_COLORKEY | LWA_ALPHA)) != (LWA_COLORKEY | LWA_ALPHA)
+        {
             let _ = SetLayeredWindowAttributes(
                 hwnd,
                 CHROMA_KEYREF,
@@ -237,7 +262,6 @@ pub fn configure_overlay_window(hwnd: HWND, passthrough: bool) {
                 LWA_COLORKEY | LWA_ALPHA,
             );
         }
-        let _ = (first, style_changed);
         apply_overlay_affinity(hwnd);
     }
 }
@@ -251,9 +275,15 @@ fn apply_overlay_affinity(hwnd: HWND) {
     } else {
         0x11u32 // WDA_EXCLUDEFROMCAPTURE
     };
-    if APPLIED_AFFINITY.swap(desired, Ordering::Relaxed) != desired {
+    if APPLIED_AFFINITY.load(Ordering::Relaxed) != desired {
         unsafe {
-            let _ = SetWindowDisplayAffinity(hwnd, desired);
+            // Only cache success: SetWindowDisplayAffinity can fail while the
+            // window is still being created/shown, and a stale cache entry
+            // would leave the HUD visible to the worker's Desktop Duplication
+            // (recursive capture -> flicker / black picture).
+            if SetWindowDisplayAffinity(hwnd, desired) != 0 {
+                APPLIED_AFFINITY.store(desired, Ordering::Relaxed);
+            }
         }
     }
 }

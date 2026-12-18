@@ -5002,7 +5002,13 @@ impl UiApp {
                 "reflex2" => {
                     self.settings.reflex2 = !self.settings.reflex2;
                     let on = self.settings.reflex2;
-                    self.push_update(true);
+                    // Live update: never restart the worker from this tile.
+                    // A worker restart throws away the present window and
+                    // leaves the screen on the bare desktop for the ~8 s
+                    // NGX warm-up; the high-priority worker class is applied
+                    // live, and the GPU queue priority env is picked up the
+                    // next time the worker is spawned (launch/rebuild).
+                    self.push_update(false);
                     self.notify(if on {
                         "Reflex 2 low-latency on"
                     } else {
