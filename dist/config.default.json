@@ -18,6 +18,7 @@
   "capture_in_worker": true,
   "pixels_in_shm": true,
   "nr_small": true,
+  "reflex2": false,
   "nr_direct": false,
   "flow_preset": "fast",
   "motion_backend": "nvofa",

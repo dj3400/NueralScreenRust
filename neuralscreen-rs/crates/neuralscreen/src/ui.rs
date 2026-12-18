@@ -986,6 +986,7 @@ fn layout_main(
         multiplier
     };
     let boost = settings.nr_small;
+    let reflex2 = settings.reflex2;
     let lens_on = settings.lens;
     let tile_gap = gfx.u(8);
     let tile_h = gfx.u(TILE_H);
@@ -1013,6 +1014,12 @@ fn layout_main(
             "Boost",
             if boost { on_s } else { off_s }.to_string(),
             boost,
+        ),
+        (
+            "reflex2",
+            "Reflex 2",
+            if reflex2 { on_s } else { off_s }.to_string(),
+            reflex2,
         ),
         (
             "lens",
@@ -2413,6 +2420,7 @@ fn layout_bar(
             fg,
         ),
         ("boost", "Boost".to_string(), settings.nr_small),
+        ("reflex2", "Reflex 2".to_string(), settings.reflex2),
         ("lens", "Camera".to_string(), settings.lens),
     ];
     let mut items: Vec<Item> = Vec::new();
@@ -4990,6 +4998,16 @@ impl UiApp {
                 "boost" => {
                     self.settings.nr_small = !self.settings.nr_small;
                     self.push_update(false);
+                }
+                "reflex2" => {
+                    self.settings.reflex2 = !self.settings.reflex2;
+                    let on = self.settings.reflex2;
+                    self.push_update(true);
+                    self.notify(if on {
+                        "Reflex 2 low-latency on"
+                    } else {
+                        "Reflex 2 low-latency off"
+                    });
                 }
                 "lens" => {
                     self.settings.lens = !self.settings.lens;

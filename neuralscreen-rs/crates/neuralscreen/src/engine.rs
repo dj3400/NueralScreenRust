@@ -439,6 +439,15 @@ fn spawn_worker(
     cmd.env("NS_NR_SMALL", if s.nr_small { "1" } else { "0" });
     cmd.env("NS_NR_RESIDUAL", if s.nr_direct { "0" } else { "1" });
     cmd.env("NS_NR_PRESET", preset_hint);
+    // Reflex 2 low-latency mode: ask the worker for a high-priority GPU queue
+    // and GPU scheduling class (the worker actually logs what Windows grants).
+    if s.reflex2 {
+        cmd.env("NS_GPU_QUEUE_PRIORITY", "high");
+        cmd.env("NS_GPU_PRIORITY", "high");
+    } else {
+        cmd.env_remove("NS_GPU_QUEUE_PRIORITY");
+        cmd.env_remove("NS_GPU_PRIORITY");
+    }
     if bundled {
         cmd.env("NS_NR_NO_BYO", "1");
     } else {
@@ -467,7 +476,10 @@ fn spawn_worker(
     let pid = child.id();
     WORKER_PID.store(pid, Ordering::Relaxed);
     winutil::set_worker_pid(pid);
-    winutil::set_pid_priority(pid, &s.process_priority);
+    winutil::set_pid_priority(
+        pid,
+        if s.reflex2 { "high" } else { s.process_priority.as_str() },
+    );
     log_to_file(
         log,
         &format!(
@@ -901,6 +913,7 @@ fn handle_command(
                 };
                 let old_fg = st.settings.frame_generation;
                 let old_nr = st.settings.nr_on;
+                let old_reflex = st.settings.reflex2;
                 let mut s = settings;
                 if !restart {
                     // Live changes never move the active feature resolution.
@@ -938,6 +951,15 @@ fn handle_command(
                         ),
                     );
                 }
+                if old_reflex != st.settings.reflex2 {
+                    log_to_file(
+                        log,
+                        &format!(
+                            "[rs] Reflex 2 low-latency mode toggled {}",
+                            if st.settings.reflex2 { "ON" } else { "OFF" }
+                        ),
+                    );
+                }
                 (
                     st.settings.work_w,
                     st.settings.work_h,
@@ -952,12 +974,18 @@ fn handle_command(
                     work_w, work_h, nr_on, fg_on
                 ),
             );
-            let (prio, pid) = state
+            let (prio, pid, reflex2) = state
                 .lock()
-                .map(|st| (st.settings.process_priority.clone(), WORKER_PID.load(Ordering::Relaxed)))
-                .unwrap_or_else(|_| ("normal".into(), 0));
+                .map(|st| {
+                    (
+                        st.settings.process_priority.clone(),
+                        WORKER_PID.load(Ordering::Relaxed),
+                        st.settings.reflex2,
+                    )
+                })
+                .unwrap_or_else(|_| ("normal".into(), 0, false));
             winutil::set_own_priority(&prio);
-            winutil::set_pid_priority(pid, &prio);
+            winutil::set_pid_priority(pid, if reflex2 { "high" } else { prio.as_str() });
             save_config(cfg, state, log);
             if restart {
                 Flow::Restart

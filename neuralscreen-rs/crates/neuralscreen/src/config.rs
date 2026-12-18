@@ -91,6 +91,7 @@ pub struct Settings {
     pub fg_lite: bool,
     pub nr_passes: u32,
     pub nr_small: bool,
+    pub reflex2: bool,
     pub nr_direct: bool,
     pub nr_preset: String,
 
@@ -465,6 +466,7 @@ impl ConfigFile {
             fg_lite: self.get_bool("fg_lite", false),
             nr_passes: self.get_u32_fallback("nr_passes", 1).clamp(1, 4),
             nr_small: self.get_bool("nr_small", true),
+            reflex2: self.get_bool("reflex2", false),
             nr_direct: self.get_bool("nr_direct", false),
             nr_preset: self.get_str("nr_preset", "default"),
             profile: profile_name.clone(),
@@ -645,6 +647,7 @@ impl ConfigFile {
         num("skin_structure", Value::from(s.skin_structure as f64));
         num("nr_on", Value::from(s.nr_on));
         num("nr_small", Value::from(s.nr_small));
+        num("reflex2", Value::from(s.reflex2));
         num("nr_direct", Value::from(s.nr_direct));
         num("nr_passes", Value::from(s.nr_passes));
         num("nr_preset", Value::from(s.nr_preset.clone()));

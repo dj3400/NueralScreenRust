@@ -78,7 +78,16 @@ off.
 
 - **Status line**: state dot, `processing` / `frame generation` / `not
   processing`, GPU name, right-anchored mono readings (`NR`, `FG`).
-- **Tiles**: `NR`, `FG` (shows the live multiplier ×n or Off), `Boost`, `Camera`.
+- **Tiles**: `NR`, `FG` (shows the live multiplier ×n or Off), `Boost`,
+  `Reflex 2`, `Camera`. **Reflex 2** toggles NeuralScreen's low-latency worker
+  mode (`reflex2` in `config.json`, default off): the worker is restarted with
+  `NS_GPU_QUEUE_PRIORITY=high`, `NS_GPU_PRIORITY=high` and High CPU priority
+  (the worker logs what Windows actually grants, e.g.
+  `[gpu] command queue priority high` / `[gpu] GPU scheduling priority high`).
+  NVIDIA Reflex 2 Frame Warp itself is a game-side integration (Streamline /
+  Reflex SDK camera + predicted-camera data and swapchain hooks) and cannot be
+  forced into arbitrary games by a screen-capture overlay; in games that
+  support Reflex 2, enable Reflex 2 in the game's own graphics settings too.
 - **DLSS 4.5 FG**: multiplier group ×2..×6; picking a step turns FG on. When
   **FG matched to the display** is on, the hint under the row shows
   `matched to the display: xN (up to xM)` and the tile shows the step actually
@@ -317,6 +326,11 @@ here (RTX 3090).
   persisted (`above_normal` applied to the UI and worker), and rebinding the
   NR toggle hotkey to `F10` — the new key persisted in `config.json` and toggled
   NR (`[rs] NR toggled OFF/ON`) while the overlay was not foreground.
+- **Reflex 2 low-latency tile**: enabled in a test config, the worker started
+  with `[gpu] command queue priority high` and `[gpu] GPU scheduling priority
+  high` (class read back `4`), completed `DDA1` capture and delivered frames
+  normally. The tile is in the main status row next to Boost and in the compact
+  bar.
 - **Window mode**: pressing `Num5` over a window switched the worker from `DDA1`
   to `WGCW` (`[wgc] capturing window ...`, `[rs] WGCW ok: 1920x1080 (single
   window ...)`), frames kept arriving, and pressing `Num5` again returned to
