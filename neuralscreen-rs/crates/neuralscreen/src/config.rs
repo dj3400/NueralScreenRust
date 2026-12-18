@@ -154,6 +154,41 @@ pub struct Settings {
 
     pub presets: BTreeMap<String, Preset>,
     pub nr_pass_params: Option<PassParams>,
+
+    // Settings page: Capture tab.
+    pub monitor: u32,
+    pub gpu: u32,
+    pub fullscreen: bool,
+    pub hdr: bool,
+    pub window_follow: bool,
+    pub pixels_in_shm: bool,
+    pub screenshot_mode: String,
+    pub screenshot_format: String,
+    pub screenshot_dir: String,
+    // Settings page: Media tab.
+    pub recording_dir: String,
+    pub record_audio: bool,
+    pub record_codec: String,
+    pub rec_indicator: bool,
+    pub gpu_record: bool,
+    pub spout: bool,
+    pub convert_dest: String,
+    pub convert_dir: String,
+    pub convert_codec: String,
+    pub convert_quality: String,
+    pub convert_image_format: String,
+    pub convert_audio: bool,
+    pub dim_on_rebuild: bool,
+    // Settings page: Program tab.
+    pub notifications: String,
+    pub process_priority: String,
+    pub tray_on_minimise: bool,
+    pub tray_on_close: bool,
+    pub keep_speed_when_hidden: bool,
+    pub autostart: bool,
+    pub residual_strength: Option<f32>,
+    // Settings page: Keys tab (command -> binding text).
+    pub hotkeys: BTreeMap<String, String>,
 }
 
 impl Settings {
@@ -404,6 +439,18 @@ impl ConfigFile {
         out
     }
 
+    fn get_hotkeys(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        if let Some(obj) = self.get("hotkeys").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    out.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        out
+    }
+
     pub fn settings(&self) -> Settings {
         let (sw, sh) = primary_screen_size();
         let cfg_w = self.get_u32_fallback("width", 0);
@@ -500,6 +547,36 @@ impl ConfigFile {
                         skin_structure: f("skin_structure", -1.0).clamp(-1.0, 2.5),
                     }
                 }),
+            monitor: self.get_u32_fallback("monitor", 0),
+            gpu: self.get_u32_fallback("gpu", 0),
+            fullscreen: self.get_bool("fullscreen", true),
+            hdr: self.get_bool("hdr", false),
+            window_follow: self.get_bool("window_follow", false),
+            pixels_in_shm: self.get_bool("pixels_in_shm", true),
+            screenshot_mode: self.get_str("screenshot_mode", "ask"),
+            screenshot_format: self.get_str("screenshot_format", "png"),
+            screenshot_dir: self.get_str("screenshot_dir", ""),
+            recording_dir: self.get_str("recording_dir", ""),
+            record_audio: self.get_bool("record_audio", true),
+            record_codec: self.get_str("record_codec", "auto"),
+            rec_indicator: self.get_bool("rec_indicator", true),
+            gpu_record: self.get_bool("gpu_record", true),
+            spout: self.get_bool("spout", false),
+            convert_dest: self.get_str("convert_dest", "source"),
+            convert_dir: self.get_str("convert_dir", ""),
+            convert_codec: self.get_str("convert_codec", "auto"),
+            convert_quality: self.get_str("convert_quality", "high"),
+            convert_image_format: self.get_str("convert_image_format", "keep"),
+            convert_audio: self.get_bool("convert_audio", true),
+            dim_on_rebuild: self.get_bool("dim_on_rebuild", true),
+            notifications: self.get_str("notifications", "all"),
+            process_priority: self.get_str("process_priority", "normal"),
+            tray_on_minimise: self.get_bool("tray_on_minimise", false),
+            tray_on_close: self.get_bool("tray_on_close", false),
+            keep_speed_when_hidden: self.get_bool("keep_speed_when_hidden", true),
+            autostart: crate::winutil::is_autostart(),
+            residual_strength: self.get("residual_strength").and_then(|v| v.as_f64()).map(|v| v as f32),
+            hotkeys: self.get_hotkeys(),
         };
         // Ensure slider values are inside the documented ranges.
         s.intensity = s.intensity.clamp(0.0, 1.0);
@@ -507,6 +584,39 @@ impl ConfigFile {
         s.local_structure = s.local_structure.clamp(0.0, 2.0);
         s.skin_structure = s.skin_structure.clamp(-1.0, 2.5);
         s.work_scale = s.work_scale.clamp(0.1, 1.0);
+        if !matches!(s.screenshot_mode.as_str(), "ask" | "auto") {
+            s.screenshot_mode = "ask".into();
+        }
+        if !matches!(s.screenshot_format.as_str(), "png" | "jpg") {
+            s.screenshot_format = "png".into();
+        }
+        if !matches!(s.record_codec.as_str(), "auto" | "av1" | "hevc" | "h264") {
+            s.record_codec = "auto".into();
+        }
+        if !matches!(s.motion_backend.as_str(), "nvofa" | "cpu") {
+            s.motion_backend = "nvofa".into();
+        }
+        if !matches!(s.notifications.as_str(), "all" | "errors" | "none") {
+            s.notifications = "all".into();
+        }
+        if !matches!(s.process_priority.as_str(), "normal" | "above_normal" | "high") {
+            s.process_priority = "normal".into();
+        }
+        if !matches!(s.theme.as_str(), "light" | "dark" | "contrast") {
+            s.theme = "light".into();
+        }
+        if !matches!(s.convert_dest.as_str(), "source" | "folder") {
+            s.convert_dest = "source".into();
+        }
+        if !matches!(s.convert_codec.as_str(), "auto" | "av1" | "hevc" | "h264") {
+            s.convert_codec = "auto".into();
+        }
+        if !matches!(s.convert_quality.as_str(), "high" | "balanced" | "small") {
+            s.convert_quality = "high".into();
+        }
+        if !matches!(s.convert_image_format.as_str(), "keep" | "png" | "jpg") {
+            s.convert_image_format = "keep".into();
+        }
         s.recompute_work();
         s
     }
@@ -595,6 +705,46 @@ impl ConfigFile {
         num("lens_warmth", Value::from(s.lens_warmth as f64));
         num("lens_tint", Value::from(s.lens_tint as f64));
         num("split", Value::from(s.split as f64));
+        num("monitor", Value::from(s.monitor));
+        num("gpu", Value::from(s.gpu));
+        num("fullscreen", Value::from(s.fullscreen));
+        num("hdr", Value::from(s.hdr));
+        num("window_follow", Value::from(s.window_follow));
+        num("pixels_in_shm", Value::from(s.pixels_in_shm));
+        num("screenshot_mode", Value::from(s.screenshot_mode.clone()));
+        num("screenshot_format", Value::from(s.screenshot_format.clone()));
+        num("screenshot_dir", Value::from(s.screenshot_dir.clone()));
+        num("recording_dir", Value::from(s.recording_dir.clone()));
+        num("record_audio", Value::from(s.record_audio));
+        num("record_codec", Value::from(s.record_codec.clone()));
+        num("rec_indicator", Value::from(s.rec_indicator));
+        num("gpu_record", Value::from(s.gpu_record));
+        num("spout", Value::from(s.spout));
+        num("convert_dest", Value::from(s.convert_dest.clone()));
+        num("convert_dir", Value::from(s.convert_dir.clone()));
+        num("convert_codec", Value::from(s.convert_codec.clone()));
+        num("convert_quality", Value::from(s.convert_quality.clone()));
+        num("convert_image_format", Value::from(s.convert_image_format.clone()));
+        num("convert_audio", Value::from(s.convert_audio));
+        num("dim_on_rebuild", Value::from(s.dim_on_rebuild));
+        num("notifications", Value::from(s.notifications.clone()));
+        num("process_priority", Value::from(s.process_priority.clone()));
+        num("tray_on_minimise", Value::from(s.tray_on_minimise));
+        num("tray_on_close", Value::from(s.tray_on_close));
+        num("keep_speed_when_hidden", Value::from(s.keep_speed_when_hidden));
+        num("motion_backend", Value::from(s.motion_backend.clone()));
+        num(
+            "residual_strength",
+            match s.residual_strength {
+                Some(v) => Value::from(v as f64),
+                None => Value::Null,
+            },
+        );
+        let mut hk_obj = Map::new();
+        for (k, v) in &s.hotkeys {
+            hk_obj.insert(k.clone(), Value::from(v.clone()));
+        }
+        num("hotkeys", Value::Object(hk_obj));
         let mut presets_obj = Map::new();
         for (name, p) in &s.presets {
             let mut o = Map::new();

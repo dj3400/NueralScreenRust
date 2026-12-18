@@ -9,6 +9,7 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -24,6 +25,8 @@ use crate::fg_auto;
 use crate::protocol::*;
 use crate::ui_protect::UiDetector;
 use crate::winutil;
+
+static WORKER_PID: AtomicU32 = AtomicU32::new(0);
 
 /// Shared luminance mapping the worker writes its 320x180 gray frame into.
 struct GrayMap {
@@ -132,6 +135,12 @@ pub enum EngineCommand {
     ToggleMenu,
     ToggleNr,
     ToggleFg,
+    ToggleLens,
+    Screenshot,
+    Record,
+    WindowMode,
+    NrPassesUp,
+    NrPassesDown,
     ScaleUp,
     ScaleDown,
     Update { settings: Settings, restart: bool },
@@ -442,6 +451,8 @@ fn spawn_worker(
         .spawn()
         .map_err(|e| format!("failed to start worker: {}", e))?;
     let pid = child.id();
+    WORKER_PID.store(pid, Ordering::Relaxed);
+    winutil::set_pid_priority(pid, &s.process_priority);
     log_to_file(
         log,
         &format!(
@@ -685,6 +696,34 @@ fn handle_command(
             save_config(cfg, state, log);
             Flow::Restart
         }
+        EngineCommand::ToggleLens => {
+            if let Ok(mut st) = state.lock() {
+                st.settings.lens = !st.settings.lens;
+                st.settings_rev = st.settings_rev.wrapping_add(1);
+                let on = st.settings.lens;
+                log_to_file(log, &format!("[rs] Camera toggled {}", if on { "ON" } else { "OFF" }));
+            }
+            save_config(cfg, state, log);
+            Flow::Continue
+        }
+        EngineCommand::NrPassesUp | EngineCommand::NrPassesDown => {
+            if let Ok(mut st) = state.lock() {
+                let up = matches!(cmd, EngineCommand::NrPassesUp);
+                let cur = st.settings.nr_passes.clamp(1, 4);
+                let next = if up { (cur + 1).min(4) } else { cur.saturating_sub(1).max(1) };
+                if next != cur {
+                    st.settings.nr_passes = next;
+                    st.settings_rev = st.settings_rev.wrapping_add(1);
+                    log_to_file(log, &format!("[rs] NR passes -> {}", next));
+                }
+            }
+            save_config(cfg, state, log);
+            Flow::Continue
+        }
+        EngineCommand::Screenshot | EngineCommand::Record | EngineCommand::WindowMode => {
+            log_to_file(log, "[rs] hotkey action is not available in the Rust build yet");
+            Flow::Continue
+        }
         EngineCommand::Update { settings, restart } => {
             let (work_w, work_h, nr_on, fg_on) = {
                 let mut st = match state.lock() {
@@ -744,6 +783,12 @@ fn handle_command(
                     work_w, work_h, nr_on, fg_on
                 ),
             );
+            let (prio, pid) = state
+                .lock()
+                .map(|st| (st.settings.process_priority.clone(), WORKER_PID.load(Ordering::Relaxed)))
+                .unwrap_or_else(|_| ("normal".into(), 0));
+            winutil::set_own_priority(&prio);
+            winutil::set_pid_priority(pid, &prio);
             save_config(cfg, state, log);
             if restart {
                 Flow::Restart

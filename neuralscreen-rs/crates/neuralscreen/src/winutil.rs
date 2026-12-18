@@ -3,14 +3,21 @@
 
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetCursorPos, SetWindowsHookExW, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_MOUSEWHEEL,
+};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, GetWindowRgnBox, ScreenToClient, SetWindowRgn, SIMPLEREGION,
+    CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, GetWindowRgnBox,
+    ScreenToClient, SetWindowRgn, HDC, HMONITOR, MONITORINFOEXW, SIMPLEREGION,
+};
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -22,10 +29,20 @@ use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::Memory::{
     VirtualAllocEx, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
 };
+use windows_sys::Win32::System::Registry::{
+    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+};
 use windows_sys::Win32::System::Threading::{
-    CreateRemoteThread, GetCurrentProcessId, GetExitCodeThread, OpenProcess, WaitForSingleObject,
-    PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
-    PROCESS_VM_WRITE,
+    CreateRemoteThread, GetCurrentProcess, GetCurrentProcessId, GetExitCodeThread, OpenProcess,
+    SetPriorityClass, WaitForSingleObject, ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::Shell::{
+    SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+    BROWSEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, FindWindowW, GetShellWindow, GetSystemMetrics, GetTopWindow, GetWindow,
@@ -47,6 +64,10 @@ static MENU_BOTTOM: AtomicI32 = AtomicI32::new(0);
 static DECORATED_ONCE: AtomicBool = AtomicBool::new(false);
 static LAYERED_ATTRS_SET: AtomicBool = AtomicBool::new(false);
 static CAPTURE_ALLOWED: OnceLock<bool> = OnceLock::new();
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+static WHEEL_HOOK: AtomicIsize = AtomicIsize::new(0);
+static HOTKEY_DOWN: AtomicU32 = AtomicU32::new(0);
 
 /// Chroma key painted behind the UI. Pixels exactly this colour are cut out
 /// of the layered window, just like the original Python HUD (magenta key).
@@ -58,6 +79,60 @@ fn capture_allowed() -> bool {
             .map(|v| v == "1")
             .unwrap_or(false)
     })
+}
+
+/// Low-level mouse-wheel hook. Windows routes WM_MOUSEWHEEL to the foreground
+/// window, and this overlay is deliberately never activated (WS_EX_NOACTIVATE),
+/// so winit/egui never see wheel input for it. Catch the wheel globally while
+/// the menu is open and the cursor is over the panel, queue it for egui, and
+/// swallow it so the desktop/game underneath does not also scroll.
+unsafe extern "system" fn wheel_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && wparam as u32 == WM_MOUSEWHEEL && !PASSTHROUGH.load(Ordering::Relaxed) {
+        let left = MENU_LEFT.load(Ordering::Relaxed);
+        if left != i32::MIN {
+            let mut pt: POINT = std::mem::zeroed();
+            if GetCursorPos(&mut pt) != 0 {
+                let hwnd = OVERLAY_HWND.load(Ordering::Relaxed) as HWND;
+                if !hwnd.is_null() {
+                    ScreenToClient(hwnd, &mut pt);
+                }
+                if pt.x >= left
+                    && pt.x <= MENU_RIGHT.load(Ordering::Relaxed)
+                    && pt.y >= MENU_TOP.load(Ordering::Relaxed)
+                    && pt.y <= MENU_BOTTOM.load(Ordering::Relaxed)
+                {
+                    let info = &*(lparam as *const MSLLHOOKSTRUCT);
+                    let delta = ((info.mouseData >> 16) & 0xffff) as i16 as i32;
+                    let _ = WHEEL_ACCUM.fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |v| Some(v.saturating_add(delta)),
+                    );
+                    return 1;
+                }
+            }
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+fn ensure_wheel_hook() {
+    if WHEEL_HOOK.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    unsafe {
+        let hmod = GetModuleHandleW(std::ptr::null());
+        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook_proc), hmod, 0);
+        if !hook.is_null() {
+            WHEEL_HOOK.store(hook as isize, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Raw WM_MOUSEWHEEL deltas accumulated since the last call (120 per notch,
+/// positive = wheel up).
+pub fn take_wheel_delta() -> i32 {
+    WHEEL_ACCUM.swap(0, Ordering::Relaxed)
 }
 
 unsafe extern "system" fn overlay_wndproc(
@@ -115,6 +190,8 @@ pub fn configure_overlay_window(hwnd: HWND, passthrough: bool) {
         return;
     }
     PASSTHROUGH.store(passthrough, Ordering::Relaxed);
+    OVERLAY_HWND.store(hwnd as isize, Ordering::Relaxed);
+    ensure_wheel_hook();
     unsafe {
         if ORIG_WNDPROC.load(Ordering::Relaxed) == 0 {
             let cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
@@ -501,3 +578,289 @@ pub fn raise_topmost_guard(hud: HWND) -> &'static str {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Settings-page helpers: autostart, priority, monitors, folder picker,
+// keyboard capture for hotkey rebinding.
+// ---------------------------------------------------------------------------
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const AUTOSTART_VALUE: &str = "NeuralScreenRust";
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn is_autostart() -> bool {
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        let sub = wide(RUN_KEY);
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+            return false;
+        }
+        let name = wide(AUTOSTART_VALUE);
+        let r = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        windows_sys::Win32::System::Registry::RegCloseKey(key);
+        r == 0
+    }
+}
+
+pub fn set_autostart(enable: bool) -> Result<(), String> {
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        let sub = wide(RUN_KEY);
+        if enable {
+            let mut disp: u32 = 0;
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut key,
+                &mut disp,
+            ) != 0
+            {
+                return Err("RegCreateKeyExW failed".into());
+            }
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| "NeuralScreenRust.exe".into());
+            let val = wide(&format!("\"{}\"", exe));
+            let name = wide(AUTOSTART_VALUE);
+            let bytes = (val.len() - 1) * 2;
+            let r = RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                val.as_ptr() as *const u8,
+                bytes as u32,
+            );
+            windows_sys::Win32::System::Registry::RegCloseKey(key);
+            if r != 0 {
+                return Err(format!("RegSetValueExW failed ({})", r));
+            }
+        } else {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut key) == 0 {
+                let name = wide(AUTOSTART_VALUE);
+                let _ = RegDeleteValueW(key, name.as_ptr());
+                windows_sys::Win32::System::Registry::RegCloseKey(key);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn priority_class(priority: &str) -> u32 {
+    match priority {
+        "high" => HIGH_PRIORITY_CLASS,
+        "above_normal" => ABOVE_NORMAL_PRIORITY_CLASS,
+        _ => NORMAL_PRIORITY_CLASS,
+    }
+}
+
+pub fn set_own_priority(priority: &str) {
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), priority_class(priority));
+    }
+}
+
+pub fn set_pid_priority(pid: u32, priority: &str) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+        if !h.is_null() {
+            let _ = SetPriorityClass(h, priority_class(priority));
+            CloseHandle(h);
+        }
+    }
+}
+
+unsafe extern "system" fn enum_monitor_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _clip: *mut RECT,
+    lparam: LPARAM,
+) -> i32 {
+    let out = &mut *(lparam as *mut Vec<String>);
+    let mut mi: MONITORINFOEXW = std::mem::zeroed();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _) != 0 {
+        let end = mi.szDevice.iter().position(|c| *c == 0).unwrap_or(mi.szDevice.len());
+        let name = String::from_utf16_lossy(&mi.szDevice[..end]);
+        let w = mi.monitorInfo.rcMonitor.right - mi.monitorInfo.rcMonitor.left;
+        let h = mi.monitorInfo.rcMonitor.bottom - mi.monitorInfo.rcMonitor.top;
+        out.push(format!("{} ({}x{})", name, w, h));
+    }
+    1
+}
+
+pub fn list_monitors() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(enum_monitor_proc),
+            &mut out as *mut _ as LPARAM,
+        );
+    }
+    out
+}
+
+/// Native "browse for folder" dialog. Blocks the UI thread while open.
+pub fn pick_folder(owner: HWND, title: &str) -> Option<String> {
+    unsafe {
+        let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let title_w = wide(title);
+        let mut display = [0u16; 260];
+        let bi = BROWSEINFOW {
+            hwndOwner: owner,
+            pidlRoot: std::ptr::null_mut(),
+            pszDisplayName: display.as_mut_ptr(),
+            lpszTitle: title_w.as_ptr(),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            lpfn: None,
+            lParam: 0,
+            iImage: 0,
+        };
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+        CoTaskMemFree(pidl as *const c_void);
+        if ok == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+}
+
+pub enum CapturedKey {
+    Clear,
+    Binding(String),
+}
+
+fn vk_name(vk: u32) -> Option<&'static str> {
+    Some(match vk {
+        0x08 => return Some("__CLEAR__"),
+        0x1B => return Some("__CLEAR__"),
+        0x30..=0x39 => ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+            [(vk - 0x30) as usize],
+        0x41..=0x5A => [
+            "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+            "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+        ][(vk - 0x41) as usize],
+        0x70..=0x87 => {
+            return Some(match vk {
+                0x70 => "F1", 0x71 => "F2", 0x72 => "F3", 0x73 => "F4", 0x74 => "F5",
+                0x75 => "F6", 0x76 => "F7", 0x77 => "F8", 0x78 => "F9", 0x79 => "F10",
+                0x7A => "F11", 0x7B => "F12", 0x7C => "F13", 0x7D => "F14", 0x7E => "F15",
+                0x7F => "F16", 0x80 => "F17", 0x81 => "F18", 0x82 => "F19", 0x83 => "F20",
+                0x84 => "F21", 0x85 => "F22", 0x86 => "F23", _ => "F24",
+            })
+        }
+        0x60..=0x69 => [
+            "Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8",
+            "Num9",
+        ][(vk - 0x60) as usize],
+        0x6A => "Nummul",
+        0x6B => "Numplus",
+        0x6D => "Numminus",
+        0x6E => "Numdot",
+        0x6F => "Numdiv",
+        0x25 => "Left",
+        0x26 => "Up",
+        0x27 => "Right",
+        0x28 => "Down",
+        0x24 => "Home",
+        0x23 => "End",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x20 => "Space",
+        0x0D => "Enter",
+        0x09 => "Tab",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
+        _ => return None,
+    })
+}
+
+/// Poll the keyboard for hotkey rebinding while the overlay is not focused.
+/// Returns Some only on a fresh non-modifier key press (edge), or Clear for
+/// Backspace / Escape.
+pub fn poll_hotkey_key() -> Option<CapturedKey> {
+    let pressed = |vk: i32| -> bool {
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    };
+    let mut down: Option<u32> = None;
+    for vk in (0x08u32..=0xFE).chain([0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E]) {
+        if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+            continue;
+        }
+        if !pressed(vk as i32) {
+            continue;
+        }
+        if vk_name(vk).is_some() {
+            down = Some(vk);
+            break;
+        }
+    }
+    let prev = HOTKEY_DOWN.load(Ordering::Relaxed);
+    match down {
+        None => {
+            HOTKEY_DOWN.store(0, Ordering::Relaxed);
+            None
+        }
+        Some(vk) => {
+            if prev == vk {
+                return None;
+            }
+            HOTKEY_DOWN.store(vk, Ordering::Relaxed);
+            let Some(name) = vk_name(vk) else {
+                return None;
+            };
+            if name == "__CLEAR__" {
+                return Some(CapturedKey::Clear);
+            }
+            let mut parts: Vec<&str> = Vec::new();
+            if pressed(0x11) || pressed(0xA2) || pressed(0xA3) {
+                parts.push("Ctrl");
+            }
+            if pressed(0x12) || pressed(0xA4) || pressed(0xA5) {
+                parts.push("Alt");
+            }
+            if pressed(0x10) || pressed(0xA0) || pressed(0xA1) {
+                parts.push("Shift");
+            }
+            parts.push(name);
+            Some(CapturedKey::Binding(parts.join("+")))
+        }
+    }
+}

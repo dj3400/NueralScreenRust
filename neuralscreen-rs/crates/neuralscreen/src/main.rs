@@ -130,9 +130,9 @@ fn main() {
         rx,
         headless_secs.is_none(),
     );
-    if settings.hotkeys_enabled {
-        hotkeys::spawn_hotkeys(tx.clone());
-    }
+    winutil::set_own_priority(&settings.process_priority);
+    hotkeys::spawn_hotkeys(tx.clone());
+    hotkeys::update_bindings(&settings.hotkeys, settings.hotkeys_enabled);
     if headless_secs.is_none() {
         taskbar::spawn(app_dir.clone(), Arc::clone(&state), tx.clone());
     }

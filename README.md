@@ -59,12 +59,20 @@ automatically for its `native\` folder and config.
 | --- | --- |
 | `Num1` | Toggle Neural Rendering (NR) on/off |
 | `Num2` | Show/hide menu (menu is interactive; outside the panel clicks pass through) |
-| `Num4` / `Num6` | Menu scale down / up (persisted in config) |
+| `Num3` | Screenshot (not available in this frontend yet) |
+| `Num4` / `Num6` | Processing resolution down / up (persisted, restarts worker) |
+| `Num5` | One-window mode (not available in this frontend yet) |
 | `Num7` | Toggle DLSS Frame Generation on/off |
+| `Num8` | Toggle Camera on/off |
+| `Numplus` / `Numminus` | NR passes up / down |
+| `Num0` | Recording (not available in this frontend yet) |
 | `Ctrl+Alt+Q` | Quit (gracefully shuts the worker down) |
 
 Hotkeys use `RegisterHotKey` plus a `GetAsyncKeyState` polling fallback, matching
-the original design so keys still work when a game grabs the keyboard.
+the original design so keys still work when a game grabs the keyboard. Every
+binding can be remapped or cleared in **Settings → Keys** (stored in the
+`hotkeys` object of `config.json`); **Global hotkeys** releases all keys while
+off.
 
 ### Menu controls
 
@@ -98,9 +106,32 @@ the original design so keys still work when a game grabs the keyboard.
   (`split` flag in `FRM1`).
 - **Action strip**: Screenshot, Record, Convert (visual parity; see limitations).
 - **Footer**: Quit and unload from memory (danger action).
+- **Gear → Settings page** (faithful to the original four-tab settings screen,
+  with the `min`/`x` header icons and `Back` footer):
+  - **Capture**: monitor chooser (enumerated with `EnumDisplayMonitors`), GPU
+    readout, HDR compatibility, Follow the focused window, Motion estimation
+    (NVOFA/CPU DIS), Screenshot saving/format, screenshot folder picker.
+  - **Media**: recording folder picker + folder system dialog, Record on the GPU,
+    Record audio, recording codec, Spout2 output, Recording indicator, Frame
+    counter corner selector (applies live), Convert a file…, and all file
+    conversion options (destination, folder, codec, quality, image format, audio).
+  - **Keys**: Global hotkeys master switch, all 12 remappable actions with click-
+    to-capture key fields (Backspace/Escape clears, invalid/unsafe bindings show
+    `key combination not recognised`), and the original keys hint.
+  - **Program**: Open menu on launch, Autostart with Windows (HKCU Run registry
+    value), Minimise/Close to tray, Keep full speed when hidden, Dim while
+    rebuilding, Language selector (12 languages persisted), Theme
+    (light/dark/contrast, applies live), Notifications (all/errors/none),
+    Process priority (normal/above normal/high, applied to the UI and worker),
+    UI Scale (80–130%), and About rows (version, GPU, driver, Windows,
+    compatibility) plus Create/Open diagnostic package and channel link.
 - Sliders step in 0.05 units (whole fps/degrees where appropriate), title bar
-  drags the panel, corner grip scales it, bottom edge resizes height, and the
-  wheel scrolls long fold-outs; fold state, scale, offsets, theme and lens/colour
+  drags the panel, corner grip scales it, bottom edge resizes height. **Mouse
+  wheel scrolling and scrollbar clicking/dragging now work** even though the
+  overlay is never the foreground window: a low-level `WH_MOUSE_LL` hook in
+  `winutil.rs` captures wheel input over the open panel and feeds it to the
+  layout, alongside the visible draggable scrollbar. Fold state, scale, offsets,
+  theme, language, hotkey overrides, settings-page options and lens/colour
   settings persist in `config.json`.
 
 ### Command line
@@ -240,6 +271,13 @@ here (RTX 3090).
   `RNSZ`; frame limit custom 15 caps source to ~15 fps and FG ×2 displays ~30.
 - Overlay: zero DDA resets, z-guard stays `hud-on-top`/client-owned, tray icon
   and taskbar helper window created, no flicker or black screen.
+- **Scrolling and Settings page**: wheel scroll and scrollbar drag verified on
+  the main page (fold-outs, Saved presets visible) and on the taller Settings
+  tabs; Settings gear opens the four tabs (Capture, Media, Keys, Program), Back
+  returns to the main page. Verified live dark theme switch, Process priority
+  persisted (`above_normal` applied to the UI and worker), and rebinding the
+  NR toggle hotkey to `F10` — the new key persisted in `config.json` and toggled
+  NR (`[rs] NR toggled OFF/ON`) while the overlay was not foreground.
 
 ## Rust rewrite structure
 
@@ -250,7 +288,9 @@ neuralscreen-rs/
   crates/neuralscreen/
     src/main.rs                   CLI, app_dir/config resolution, eframe startup
     src/config.rs                 config.json compatibility, profiles, presets,
-                                  menu state, lens/colour, per-pass parameters
+                                  menu state, lens/colour, per-pass parameters,
+                                  all settings-page keys (capture, media, hotkeys,
+                                  program/appearance)
     src/protocol.rs               worker binary protocol pack/unpack (FRM1/OUT1,
                                   RNSZ/PPRM/LENS/GRAY/UIRC)
     src/engine.rs                 worker spawn, DLL injection, handshake, frame loop,
@@ -265,7 +305,7 @@ neuralscreen-rs/
     src/taskbar.rs                taskbar helper window + system tray icon/menu
     src/winutil.rs                DLL injection, job object, layered chroma-key
                                   overlay window, WndProc hit-testing, z-guard
-    src/hotkeys.rs                global hotkeys + polling fallback
+    src/hotkeys.rs                global hotkeys, remappable bindings + polling fallback
 ```
 
 Build from source (Rust 1.100+, MSVC toolchain on Windows):
@@ -298,15 +338,15 @@ This rewrite focuses on the core NR + Frame Generation pipeline, the RTX 20–50
 FG fix and a faithful main overlay menu. The following original features are not
 implemented yet in this frontend:
 
-- the gear/settings page (tabs CAPTURE / RECORDING / PROGRAM / HOTKEYS), theme/
-  language/frame-counter selectors (values can still be edited in `config.json`,
-  and the UI honours `theme` and `fps_overlay`), notifications, process priority,
-  custom hotkey rebinding;
-- recording, screenshots, file conversion, one-window mode, Spout output, HDR,
-  audio recording (the action cells show the original labels and give an alert;
-  the worker-side features remain present but unused). The taskbar/tray helper IS
-  implemented;
-- the Python frontend's full 12-language i18n (the menu uses the English strings);
+- recording, screenshots, file conversion, one-window mode, Spout output, HDR
+  capture and audio recording: the **Settings page is implemented and every
+  option is editable and persisted**, and live options (theme, frame counter,
+  notifications, process priority, autostart, hotkeys/rebinding, tray flags) are
+  applied; the capture/encode worker backends for Recording, Screenshot,
+  Convert, Spout, HDR and window-follow still give an alert instead of encoding.
+  The taskbar/tray helper IS implemented;
+- the Python frontend's full 12-language i18n: the Language selector persists
+  all 12 choices, but the overlay strings are currently English only;
 - CPU/shared-memory pixel path (`capture_in_worker: false` or
   `worker_present: false` is rejected with a clear error; the app always uses the
   worker's DDA capture + worker overlay presentation, which is the original

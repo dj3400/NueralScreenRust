@@ -23,6 +23,7 @@ use crate::winutil;
 pub const WINDOW_TITLE: &str = "NeuralScreenRust Overlay";
 const APP_VERSION: &str = "2.7.3";
 const REPO_URL: &str = "https://github.com/perseval-BLR/DLSS5-NeuralScreen";
+const CHANNEL_URL: &str = "https://www.youtube.com/@perseval_BLR/videos";
 
 // Base layout (1440p units) copied from overlay_ui.py.
 const PANEL_W: f32 = 540.0;
@@ -428,6 +429,27 @@ enum HKind {
         value: String,
         cell: bool,
     },
+    Tab {
+        label: String,
+        active: bool,
+    },
+    Section {
+        title: String,
+    },
+    Note {
+        text: String,
+    },
+    Hotkey {
+        label: String,
+        key_text: String,
+        capturing: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Main,
+    Settings,
 }
 
 #[derive(Clone)]
@@ -722,6 +744,66 @@ impl<'a> Lay<'a> {
             },
         });
     }
+    fn section(&mut self, title: &str) {
+        // Air above the block then a small uppercase caption with a hairline.
+        self.cy += self.u(6);
+        let y = self.cy;
+        let h = self.u(SMALL_SIZE) + self.u(12);
+        let rect = R::new(self.pad, y, self.inner_w, h);
+        self.items.push(Item {
+            key: String::new(),
+            rect,
+            hit: None,
+            kind: HKind::Section {
+                title: title.to_string(),
+            },
+        });
+        self.cy = y + h + self.u(4);
+    }
+    fn tab(&mut self, key: &str, label: &str, rect: R, active: bool) {
+        self.items.push(Item {
+            key: key.to_string(),
+            rect,
+            hit: Some(rect),
+            kind: HKind::Tab {
+                label: label.to_string(),
+                active,
+            },
+        });
+    }
+    fn note(&mut self, key: &str, text: &str) {
+        let lines = wrap_hint(self.gfx, text, self.inner_w, self.small_size);
+        let line_h = self.small_lh + self.u(4);
+        let h = (lines.len() as i32).max(1) * line_h + self.u(2);
+        let y = self.cy;
+        let rect = R::new(self.pad, y, self.inner_w, h);
+        self.items.push(Item {
+            key: key.to_string(),
+            rect,
+            hit: None,
+            kind: HKind::Note {
+                text: text.to_string(),
+            },
+        });
+        self.cy = y + h + self.gap;
+    }
+    fn hotkey(&mut self, cmd: &str, label: &str, key_text: &str, capturing: bool) {
+        let y = self.cy;
+        let rect = R::new(self.pad, y, self.inner_w, self.ctrl_h);
+        let fw = self.u(170);
+        let hit = R::new(self.pad + self.inner_w - fw, y, fw, self.ctrl_h);
+        self.items.push(Item {
+            key: cmd.to_string(),
+            rect,
+            hit: Some(hit),
+            kind: HKind::Hotkey {
+                label: label.to_string(),
+                key_text: key_text.to_string(),
+                capturing,
+            },
+        });
+        self.cy = y + self.ctrl_h + self.u(6);
+    }
     fn toggle_row(
         &mut self,
         key: &str,
@@ -774,6 +856,9 @@ fn layout_main(
     opt_index_in: i32,
     renaming: Option<&str>,
     rename_text: &str,
+    page: Page,
+    settings_tab: usize,
+    capturing: Option<&str>,
 ) -> Layout {
     let pad = gfx.u(PAD);
     let label_h = gfx.u(LABEL_H);
@@ -821,7 +906,11 @@ fn layout_main(
     let iw = gfx.u(ICON_W);
     let igap = gfx.u(8);
     let iy = gfx.u(TITLE_H) / 2 - iw / 2;
-    let order = ["x", "min", "mini", "gear", "help"];
+    let order: &[&str] = if page == Page::Settings {
+        &["x", "min"]
+    } else {
+        &["x", "min", "mini", "gear", "help"]
+    };
     for (idx, kind) in order.iter().enumerate() {
         let ix = pad + inner_w - iw - (idx as i32) * (iw + igap);
         let r = R::new(ix, iy, iw, iw);
@@ -836,6 +925,30 @@ fn layout_main(
     }
 
     let mut cy = gfx.u(TITLE_H) + gfx.u(SECTION_GAP);
+    if page == Page::Settings {
+        layout_settings(
+            &mut lay,
+            cy,
+            settings_tab,
+            capturing,
+            w,
+            inner_w,
+            pad,
+        );
+        return finish_layout(
+            lay,
+            w,
+            inner_w,
+            pad,
+            ctrl_h,
+            screen_w,
+            screen_h,
+            scroll_in,
+            open_choice,
+            opt_scroll_in,
+            opt_index_in,
+        );
+    }
     let line_h = gfx.u(SMALL_SIZE) + gfx.u(18);
     lay.stats_rel = R::new(pad, cy, inner_w, line_h);
     cy += line_h + gap;
@@ -1421,6 +1534,533 @@ fn layout_main(
     });
     lay.cy += act_h + pad;
 
+    finish_layout(
+        lay,
+        w,
+        inner_w,
+        pad,
+        ctrl_h,
+        screen_w,
+        screen_h,
+        scroll_in,
+        open_choice,
+        opt_scroll_in,
+        opt_index_in,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_settings(
+    lay: &mut Lay,
+    cy_in: i32,
+    tab: usize,
+    capturing: Option<&str>,
+    _w: i32,
+    inner_w: i32,
+    pad: i32,
+) {
+    lay.cy = cy_in;
+    let settings = lay.settings;
+    let tabs = [
+        ("capture", "Capture"),
+        ("rec", "Media"),
+        ("keys", "Keys"),
+        ("app", "Program"),
+    ];
+    let tab_h = lay.u(15) + 2 * lay.u(10);
+    let tab_w = inner_w / tabs.len() as i32;
+    for (idx, (key, label)) in tabs.iter().enumerate() {
+        let cw = if idx < tabs.len() - 1 {
+            tab_w
+        } else {
+            inner_w - tab_w * (tabs.len() as i32 - 1)
+        };
+        let r = R::new(pad + idx as i32 * tab_w, lay.cy, cw, tab_h);
+        lay.tab(key, label, r, idx == tab);
+    }
+    lay.cy += tab_h + lay.u(4);
+
+    let path_row = |lay: &mut Lay, key: &str, path: &str, dialog_title: &str| {
+        let _ = dialog_title;
+        let bgap = lay.u(8);
+        let btn_w = lay.u(120).max(inner_w / 3);
+        let path_r = R::new(pad, lay.cy, inner_w - btn_w - bgap, lay.ctrl_h);
+        let shown = if path.trim().is_empty() {
+            "(default)".to_string()
+        } else {
+            path.to_string()
+        };
+        lay.items.push(Item {
+            key: format!("{}_path", key),
+            rect: path_r,
+            hit: None,
+            kind: HKind::Info {
+                label: String::new(),
+                value: shown,
+                cell: false,
+            },
+        });
+        let btn_r = R::new(pad + inner_w - btn_w, lay.cy, btn_w, lay.ctrl_h);
+        lay.button(
+            key,
+            "Change folder...",
+            btn_r,
+            false,
+            false,
+            None,
+            None,
+            true,
+            false,
+            false,
+        );
+        lay.cy += lay.ctrl_h + lay.gap;
+    };
+
+    match tab {
+        0 => {
+            // ---- Capture -------------------------------------------------
+            lay.section("capture");
+            let monitors = winutil::list_monitors();
+            let monitors = if monitors.is_empty() {
+                vec![format!("Display 1 ({}x{})", settings.full_w, settings.full_h)]
+            } else {
+                monitors
+            };
+            let mopts: Vec<String> = (0..monitors.len()).map(|i| i.to_string()).collect();
+            let mopt_refs: Vec<&str> = mopts.iter().map(|s| s.as_str()).collect();
+            let cur_mon = settings.monitor.to_string();
+            lay.choice(
+                "monitor",
+                "Monitor",
+                &cur_mon,
+                &mopt_refs,
+                monitors.clone(),
+                if monitors.len() > 1 {
+                    "a layer over the whole monitor - it cannot be dragged"
+                } else {
+                    ""
+                },
+            );
+            if !lay.status.gpu_name.is_empty() {
+                let r = R::new(pad, lay.cy, inner_w, lay.label_h);
+                lay.items.push(Item {
+                    key: "capture_gpu".into(),
+                    rect: r,
+                    hit: None,
+                    kind: HKind::Info {
+                        label: "GPU".into(),
+                        value: lay.status.gpu_name.clone(),
+                        cell: false,
+                    },
+                });
+                lay.cy += lay.label_h + lay.u(4);
+            }
+            lay.toggle(
+                "hdr",
+                "HDR compatibility (experimental)",
+                settings.hdr,
+                "captures an HDR screen in FP16; restarts the worker",
+                false,
+            );
+            lay.toggle(
+                "window_follow",
+                "Follow the focused window",
+                settings.window_follow,
+                "Window mode: the window in focus for 2.5 s becomes the source",
+                false,
+            );
+            lay.choice(
+                "motion_backend",
+                "Motion estimation",
+                &settings.motion_backend,
+                &["nvofa", "cpu"],
+                vec!["NVOFA".into(), "CPU DIS".into()],
+                "Restarts worker; CPU fallback if unavailable",
+            );
+            lay.choice(
+                "screenshot_mode",
+                "Screenshot saving",
+                &settings.screenshot_mode,
+                &["ask", "auto"],
+                vec!["Save As".into(), "Save automatically".into()],
+                "",
+            );
+            lay.segmented(
+                "screenshot_format",
+                "Screenshot format",
+                &settings.screenshot_format,
+                &["png", "jpg"],
+                &["PNG", "JPG"],
+                None,
+            );
+            path_row(lay, "shot_dir", &settings.screenshot_dir, "Screenshot folder");
+        }
+        1 => {
+            // ---- Media: recording, frame counter, conversion ------------
+            lay.section("recording");
+            let mut rec_label = "Recording folder...".to_string();
+            if !settings.recording_dir.is_empty() {
+                rec_label = format!("{}  ·  {}", rec_label, settings.recording_dir);
+            }
+            let r = R::new(pad, lay.cy, inner_w, lay.ctrl_h);
+            lay.button(
+                "record_dir",
+                &rec_label,
+                r,
+                false,
+                false,
+                None,
+                None,
+                false,
+                false,
+                false,
+            );
+            lay.cy += lay.ctrl_h + lay.gap;
+            lay.toggle(
+                "gpu_record",
+                "Record on the GPU",
+                settings.gpu_record,
+                "no FPS cost; the menu is not recorded",
+                false,
+            );
+            lay.toggle(
+                "record_audio",
+                "Record audio",
+                settings.record_audio,
+                "",
+                false,
+            );
+            lay.segmented(
+                "record_codec",
+                "Recording codec",
+                &settings.record_codec,
+                &["auto", "av1", "hevc", "h264"],
+                &["Auto", "AV1", "HEVC", "H.264"],
+                None,
+            );
+            lay.toggle(
+                "spout",
+                "Spout2 output (OBS)",
+                settings.spout,
+                "adds a Spout2 Capture source in OBS, in any mode",
+                false,
+            );
+            lay.toggle(
+                "rec_indicator",
+                "Recording indicator",
+                settings.rec_indicator,
+                "",
+                false,
+            );
+            lay.segmented(
+                "fps_overlay",
+                "Frame counter",
+                &settings.fps_overlay,
+                &["off", "tl", "tr", "bl", "br"],
+                &["—", "↖", "↗", "↙", "↘"],
+                None,
+            );
+            lay.section("file conversion");
+            let r = R::new(pad, lay.cy, inner_w, lay.ctrl_h);
+            lay.button(
+                "convert",
+                "Convert a file...",
+                r,
+                false,
+                false,
+                None,
+                None,
+                false,
+                false,
+                false,
+            );
+            lay.cy += lay.ctrl_h + lay.gap;
+            lay.note(
+                "convert_hint",
+                "the picture your sliders are set to, applied to a file",
+            );
+            lay.segmented(
+                "convert_dest",
+                "Destination",
+                &settings.convert_dest,
+                &["source", "folder"],
+                &["Next to the file", "Folder"],
+                None,
+            );
+            if settings.convert_dest == "folder" {
+                path_row(lay, "convert_dir", &settings.convert_dir, "Conversion folder");
+            }
+            lay.segmented(
+                "convert_codec",
+                "Codec",
+                &settings.convert_codec,
+                &["auto", "av1", "hevc", "h264"],
+                &["Auto", "AV1", "HEVC", "H.264"],
+                None,
+            );
+            lay.segmented(
+                "convert_quality",
+                "Quality",
+                &settings.convert_quality,
+                &["high", "balanced", "small"],
+                &["High", "Balanced", "Small"],
+                None,
+            );
+            lay.segmented(
+                "convert_image_format",
+                "Images",
+                &settings.convert_image_format,
+                &["keep", "png", "jpg"],
+                &["Keep", "PNG", "JPG"],
+                None,
+            );
+            lay.toggle(
+                "convert_audio",
+                "Audio",
+                settings.convert_audio,
+                "",
+                false,
+            );
+        }
+        2 => {
+            // ---- Keys ----------------------------------------------------
+            lay.section("hotkeys");
+            lay.toggle(
+                "hotkeys_enabled",
+                "Global hotkeys",
+                settings.hotkeys_enabled,
+                "the numpad is free for other programs while they are off",
+                false,
+            );
+            for (cmd, label, default) in crate::hotkeys::HOTKEY_ROWS {
+                let raw = settings
+                    .hotkeys
+                    .get(cmd)
+                    .cloned()
+                    .unwrap_or_else(|| default.to_string());
+                let key_text = if raw.trim().is_empty() || raw.trim() == "—" {
+                    "none".to_string()
+                } else {
+                    raw
+                };
+                lay.hotkey(cmd, label, &key_text, capturing == Some(cmd));
+            }
+            lay.cy += lay.u(8);
+            lay.note(
+                "keys_hint",
+                "the keys live here, and nowhere else in the menu\nBackspace clears a key",
+            );
+        }
+        _ => {
+            // ---- Program ------------------------------------------------
+            lay.section("behaviour");
+            lay.toggle(
+                "open_on_start",
+                "Open menu on launch",
+                settings.open_menu_on_start,
+                "",
+                false,
+            );
+            lay.toggle(
+                "autostart",
+                "Autostart with Windows",
+                settings.autostart,
+                "",
+                false,
+            );
+            lay.toggle(
+                "tray_on_minimise",
+                "Minimise to tray",
+                settings.tray_on_minimise,
+                "the neural pass keeps running in the tray",
+                false,
+            );
+            lay.toggle(
+                "tray_on_close",
+                "Close to tray",
+                settings.tray_on_close,
+                "",
+                false,
+            );
+            lay.toggle(
+                "keep_speed_when_hidden",
+                "Keep full speed when hidden",
+                settings.keep_speed_when_hidden,
+                "costs power and heat",
+                false,
+            );
+            lay.toggle(
+                "dim_on_rebuild",
+                "Dim while rebuilding",
+                settings.dim_on_rebuild,
+                "",
+                false,
+            );
+            lay.section("appearance");
+            let langs = [
+                ("en", "English"),
+                ("ru", "Русский"),
+                ("fr", "Français"),
+                ("de", "Deutsch"),
+                ("es", "Español"),
+                ("it", "Italiano"),
+                ("pt", "Português"),
+                ("pl", "Polski"),
+                ("uk", "Українська"),
+                ("zh", "中文"),
+                ("ja", "日本語"),
+                ("ko", "한국어"),
+            ];
+            let lopts: Vec<&str> = langs.iter().map(|(c, _)| *c).collect();
+            let llabels: Vec<String> = langs.iter().map(|(_, l)| l.to_string()).collect();
+            lay.choice(
+                "lang",
+                "Language",
+                &settings.lang,
+                &lopts,
+                llabels,
+                "",
+            );
+            lay.segmented(
+                "theme",
+                "Theme",
+                &settings.theme,
+                &["light", "dark", "contrast"],
+                &["Light", "Dark", "Contrast"],
+                None,
+            );
+            lay.segmented(
+                "notifications",
+                "Notifications",
+                &settings.notifications,
+                &["all", "errors", "none"],
+                &["All", "Errors", "None"],
+                None,
+            );
+            lay.segmented(
+                "process_priority",
+                "Process priority",
+                &settings.process_priority,
+                &["normal", "above_normal", "high"],
+                &["Normal", "Above normal", "High"],
+                None,
+            );
+            let steps = ["0.8", "0.9", "1", "1.15", "1.3"];
+            let step = steps
+                .iter()
+                .min_by(|a, b| {
+                    let da = (a.parse::<f32>().unwrap_or(1.0) - settings.menu_scale).abs();
+                    let db = (b.parse::<f32>().unwrap_or(1.0) - settings.menu_scale).abs();
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .copied()
+                .unwrap_or("1");
+            lay.segmented(
+                "menu_scale",
+                "Scale",
+                step,
+                &steps,
+                &["80%", "90%", "100%", "115%", "130%"],
+                None,
+            );
+
+            lay.section("about");
+            let about_rows = [
+                ("about_version", "Version", APP_VERSION.to_string()),
+                (
+                    "about_gpu",
+                    "GPU",
+                    if lay.status.gpu_name.is_empty() {
+                        "—".to_string()
+                    } else {
+                        lay.status.gpu_name.clone()
+                    },
+                ),
+                ("about_driver", "Driver", "NVIDIA".to_string()),
+                ("about_windows", "Windows", "Windows".to_string()),
+                (
+                    "about_compat",
+                    "Compatibility",
+                    if lay.status.nr_ready {
+                        "validated".to_string()
+                    } else {
+                        "not run".to_string()
+                    },
+                ),
+            ];
+            for (key, label, value) in about_rows {
+                let r = R::new(pad, lay.cy, inner_w, lay.label_h);
+                lay.items.push(Item {
+                    key: key.to_string(),
+                    rect: r,
+                    hit: None,
+                    kind: HKind::Info {
+                        label: label.to_string(),
+                        value,
+                        cell: false,
+                    },
+                });
+                lay.cy += lay.label_h + lay.u(4);
+            }
+            lay.cy += lay.u(4);
+            for (key, label) in [
+                ("diagnostics", "Create diagnostic package"),
+                ("diagnostics_open", "Open diagnostic package folder"),
+                ("channel", "Channel: @perseval_BLR"),
+            ] {
+                let r = R::new(pad, lay.cy, inner_w, lay.act_h);
+                lay.button(
+                    key,
+                    label,
+                    r,
+                    false,
+                    false,
+                    None,
+                    None,
+                    false,
+                    false,
+                    false,
+                );
+                lay.cy += lay.act_h + lay.u(6);
+            }
+        }
+    }
+
+    // Footer: Back, matching the original settings page.
+    lay.cy += lay.u(6);
+    lay.rule_rel = R::new(pad, lay.cy, inner_w, 1);
+    lay.cy += lay.u(14);
+    let back_r = R::new(pad, lay.cy, inner_w, lay.act_h);
+    lay.items.push(Item {
+        key: "back".into(),
+        rect: back_r,
+        hit: Some(back_r),
+        kind: HKind::Action {
+            label: "Back".into(),
+            danger: false,
+            square: false,
+            square_danger: false,
+        },
+    });
+    lay.cy += lay.act_h + lay.pad;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_layout(
+    mut lay: Lay,
+    w: i32,
+    inner_w: i32,
+    pad: i32,
+    ctrl_h: i32,
+    screen_w: i32,
+    screen_h: i32,
+    scroll_in: i32,
+    open_choice: Option<&str>,
+    opt_scroll_in: i32,
+    opt_index_in: i32,
+) -> Layout {
+    let gfx = lay.gfx;
+    let settings = lay.settings;
     // ---- Panel rect, scroll clamp, coordinate translation ---------------
     let content_h = lay.cy;
     let title_h = gfx.u(TITLE_H);
@@ -1589,6 +2229,7 @@ fn layout_main(
         is_bar: false,
     }
 }
+
 
 fn layout_bar(
     gfx: &Gfx,
@@ -1781,6 +2422,7 @@ enum Hover {
     Title,
     Grip,
     Edge,
+    Scroll,
     Icon(usize),
     Item(usize),
     Option(usize),
@@ -1789,6 +2431,7 @@ enum Hover {
 fn item_zone(it: &Item) -> Option<R> {
     match &it.kind {
         HKind::Toggle { segments_only, .. } if *segments_only => None,
+        HKind::Section { .. } | HKind::Note { .. } => None,
         HKind::Icon { .. } => it.hit,
         _ => it.hit.or(Some(it.rect)),
     }
@@ -1812,6 +2455,17 @@ fn hit_test(layout: &Layout, px: f32, py: f32) -> Hover {
     }
     if layout.viewport.h > 0 && !layout.viewport.contains(px, py) {
         return Hover::None;
+    }
+    if layout.max_scroll > 0 && layout.scroll_track.h > 0 {
+        let sb = R::new(
+            layout.scroll_track.x - 10,
+            layout.scroll_track.y,
+            layout.scroll_track.w + 20,
+            layout.scroll_track.h,
+        );
+        if sb.contains(px, py) {
+            return Hover::Scroll;
+        }
     }
     for (idx, opt) in layout.options.iter().enumerate() {
         if opt.rect.contains(px, py) {
@@ -2261,6 +2915,7 @@ fn draw_panel(
     dragging_title: bool,
     dragging_grip: bool,
     dragging_edge: bool,
+    dragging_scroll: bool,
 ) {
     if lay.is_bar {
         draw_bar(p, gfx, pal, lay, settings, hover);
@@ -2364,7 +3019,7 @@ fn draw_panel(
     if lay.max_scroll > 0 {
         let radius = lay.scroll_thumb.w / 2;
         pr_rect(p, &lay.scroll_track, radius, pal.surface);
-        let active = *hover == Hover::Edge || dragging_edge;
+        let active = *hover == Hover::Scroll || dragging_scroll;
         pr_rect(
             p,
             &lay.scroll_thumb,
@@ -3273,6 +3928,158 @@ fn draw_item(
                 }
             }
         }
+        HKind::Tab { label, active } => {
+            let radius = gfx.u(4);
+            if *active || hot {
+                pr_rect(p, &it.rect, radius, pal.surface);
+            }
+            if *active {
+                let txt = clip_text(gfx, label, small, false, it.rect.w - gfx.u(24));
+                let tw = gfx.measure(&txt, small, false);
+                let gap = gfx.u(9);
+                let sq = gfx.u(7);
+                let total = sq + gap + tw;
+                let left = it.rect.cx() - total / 2;
+                let sq_r = R::new(left, it.rect.cy() - sq / 2, sq, sq);
+                pr_rect(p, &sq_r, gfx.u(1), pal.accent);
+                ptext(
+                    p,
+                    gfx,
+                    &txt,
+                    (left + sq + gap) as f32,
+                    it.rect.cy() as f32,
+                    small,
+                    false,
+                    pal.text,
+                    Align2::LEFT_CENTER,
+                );
+            } else {
+                let txt = clip_text(gfx, label, small, false, it.rect.w - gfx.u(8));
+                ptext(
+                    p,
+                    gfx,
+                    &txt,
+                    it.rect.cx() as f32,
+                    it.rect.cy() as f32,
+                    small,
+                    false,
+                    pal.muted,
+                    Align2::CENTER_CENTER,
+                );
+            }
+        }
+        HKind::Section { title } => {
+            let txt = clip_text(gfx, &title.to_uppercase(), small, true, it.rect.w - gfx.u(8));
+            ptext(
+                p,
+                gfx,
+                &txt,
+                it.rect.x as f32,
+                it.rect.cy() as f32,
+                small,
+                true,
+                pal.muted,
+                Align2::LEFT_CENTER,
+            );
+            let tw = gfx.measure(&txt, small, true);
+            let lx = it.rect.x + tw + gfx.u(10);
+            if lx < it.rect.right() {
+                pline(
+                    p,
+                    lx as f32,
+                    it.rect.cy() as f32,
+                    it.rect.right() as f32,
+                    it.rect.cy() as f32,
+                    gfx.u(1).max(1) as f32,
+                    pal.border,
+                );
+            }
+        }
+        HKind::Note { text } => {
+            let mut y = it.rect.y + gfx.u(2);
+            for line in wrap_hint(gfx, text, it.rect.w, small) {
+                let t = clip_text(gfx, &line, small, false, it.rect.w);
+                ptext(
+                    p,
+                    gfx,
+                    &t,
+                    it.rect.x as f32,
+                    y as f32,
+                    small,
+                    false,
+                    pal.muted,
+                    Align2::LEFT_TOP,
+                );
+                y += small_lh + gfx.u(4);
+            }
+        }
+        HKind::Hotkey {
+            label,
+            key_text,
+            capturing,
+        } => {
+            let ltxt = clip_text(gfx, label, small, false, it.rect.w - gfx.u(180));
+            ptext(
+                p,
+                gfx,
+                &ltxt,
+                it.rect.x as f32,
+                it.rect.cy() as f32,
+                small,
+                false,
+                pal.text,
+                Align2::LEFT_CENTER,
+            );
+            let fw = gfx.u(170);
+            let field = R::new(it.rect.right() - fw, it.rect.y, fw, it.rect.h);
+            let radius = gfx.u(RADIUS / 2.0);
+            if *capturing {
+                pr_rect(p, &field, radius, pal.bg);
+                pr_stroke(p, &field, radius, gfx.u(2).max(2) as f32, pal.accent);
+                let txt = clip_text(gfx, "press a key...", small, false, field.w - gfx.u(10));
+                ptext(
+                    p,
+                    gfx,
+                    &txt,
+                    field.cx() as f32,
+                    field.cy() as f32,
+                    small,
+                    false,
+                    pal.accent,
+                    Align2::CENTER_CENTER,
+                );
+            } else {
+                pr_rect(p, &field, radius, pal.surface);
+                pr_stroke(
+                    p,
+                    &field,
+                    radius,
+                    gfx.u(1) as f32,
+                    if hot { pal.accent } else { pal.border },
+                );
+                let none = key_text.is_empty() || key_text == "—" || key_text == "none";
+                let (txt, mono, color) = if none {
+                    ("none".to_string(), false, pal.muted)
+                } else {
+                    (
+                        clip_text(gfx, key_text, small, true, field.w - gfx.u(10)),
+                        true,
+                        pal.text,
+                    )
+                };
+                ptext(
+                    p,
+                    gfx,
+                    &txt,
+                    field.cx() as f32,
+                    field.cy() as f32,
+                    small,
+                    mono,
+                    color,
+                    Align2::CENTER_CENTER,
+                );
+            }
+        }
     }
 }
 
@@ -3462,6 +4269,7 @@ enum Drag {
     MoveBar { start: Pos2, base: [i32; 2] },
     Scale { start: Pos2, base: f32 },
     Height { start_y: i32, base: i32 },
+    Scroll { start_y: i32, base: i32 },
     Slider { key: String, pending_restart: bool },
 }
 
@@ -3473,6 +4281,9 @@ pub struct UiApp {
     last_toggle_seq: u64,
     seen_settings_rev: u64,
     settings: Settings,
+    page: Page,
+    settings_tab: usize,
+    capturing: Option<String>,
     scroll: i32,
     open_choice: Option<String>,
     opt_scroll: i32,
@@ -3504,6 +4315,9 @@ impl UiApp {
             last_toggle_seq: 0,
             seen_settings_rev: 0,
             settings,
+            page: Page::Main,
+            settings_tab: 0,
+            capturing: None,
             scroll: 0,
             open_choice: None,
             opt_scroll: 0,
@@ -3563,8 +4377,20 @@ impl UiApp {
     }
 
     fn notify(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        let mode = self.settings.notifications.as_str();
+        let is_error = text.to_lowercase().contains("fail")
+            || text.to_lowercase().contains("error")
+            || text.to_lowercase().contains("not recognised");
+        if mode == "none" || (mode == "errors" && !is_error) {
+            return;
+        }
         self.alerts
-            .push((text.into(), Instant::now() + Duration::from_millis(4200)));
+            .push((text, Instant::now() + Duration::from_millis(4200)));
+    }
+
+    fn apply_hotkeys(&self) {
+        crate::hotkeys::update_bindings(&self.settings.hotkeys, self.settings.hotkeys_enabled);
     }
 
     fn menu_open(&self) -> bool {
@@ -3855,6 +4681,33 @@ impl UiApp {
                     self.push_update(false);
                 }
             }
+            "monitor" => {
+                if let Ok(v) = value.parse::<u32>() {
+                    self.settings.monitor = v;
+                    self.push_update(false);
+                }
+            }
+            "motion_backend" => {
+                if matches!(value, "nvofa" | "cpu") {
+                    self.settings.motion_backend = value.to_string();
+                    self.push_update(true);
+                }
+            }
+            "screenshot_mode" => {
+                if matches!(value, "ask" | "auto") {
+                    self.settings.screenshot_mode = value.to_string();
+                    self.push_update(false);
+                }
+            }
+            "lang" => {
+                if matches!(
+                    value,
+                    "en" | "ru" | "fr" | "de" | "es" | "it" | "pt" | "pl" | "uk" | "zh" | "ja" | "ko"
+                ) {
+                    self.settings.lang = value.to_string();
+                    self.push_update(false);
+                }
+            }
             _ => {}
         }
         self.open_choice = None;
@@ -3885,6 +4738,7 @@ impl UiApp {
             },
             HKind::Toggle { on, .. } => {
                 let new = !*on;
+                let mut restart = false;
                 match key.as_str() {
                     "fg_ui_protect" => self.settings.fg_ui_protect = new,
                     "fg_lite" => self.settings.fg_lite = new,
@@ -3906,10 +4760,56 @@ impl UiApp {
                             });
                         }
                     }
+                    "hdr" => {
+                        self.settings.hdr = new;
+                        restart = true;
+                    }
+                    "window_follow" => self.settings.window_follow = new,
+                    "gpu_record" => self.settings.gpu_record = new,
+                    "record_audio" => self.settings.record_audio = new,
+                    "spout" => self.settings.spout = new,
+                    "rec_indicator" => self.settings.rec_indicator = new,
+                    "convert_audio" => self.settings.convert_audio = new,
+                    "dim_on_rebuild" => self.settings.dim_on_rebuild = new,
+                    "hotkeys_enabled" => {
+                        self.settings.hotkeys_enabled = new;
+                        self.apply_hotkeys();
+                    }
+                    "open_on_start" => self.settings.open_menu_on_start = new,
+                    "autostart" => match winutil::set_autostart(new) {
+                        Ok(()) => {
+                            self.settings.autostart = new;
+                            self.notify(if new { "Autostart ON" } else { "Autostart OFF" });
+                        }
+                        Err(e) => self.notify(format!("Autostart failed: {}", e)),
+                    },
+                    "tray_on_minimise" => self.settings.tray_on_minimise = new,
+                    "tray_on_close" => self.settings.tray_on_close = new,
+                    "keep_speed_when_hidden" => self.settings.keep_speed_when_hidden = new,
                     _ => {}
                 }
-                self.push_update(false);
+                self.push_update(restart);
             }
+            HKind::Tab { .. } => {
+                self.settings_tab = match key.as_str() {
+                    "capture" => 0,
+                    "rec" => 1,
+                    "keys" => 2,
+                    "app" => 3,
+                    _ => 0,
+                };
+                self.scroll = 0;
+                self.open_choice = None;
+                self.capturing = None;
+            }
+            HKind::Hotkey { .. } => {
+                if self.capturing.as_deref() == Some(key.as_str()) {
+                    self.capturing = None;
+                } else {
+                    self.capturing = Some(key.clone());
+                }
+            }
+            HKind::Section { .. } | HKind::Note { .. } => {}
             HKind::Slider { .. } => {
                 self.drag = Drag::Slider {
                     key: key.clone(),
@@ -3995,6 +4895,76 @@ impl UiApp {
                             self.notify("Window mode is not available in the Rust build");
                         }
                     }
+                    "screenshot_format" => {
+                        if matches!(value.as_str(), "png" | "jpg") {
+                            self.settings.screenshot_format = value.clone();
+                            self.push_update(false);
+                        }
+                    }
+                    "record_codec" => {
+                        if matches!(value.as_str(), "auto" | "av1" | "hevc" | "h264") {
+                            self.settings.record_codec = value.clone();
+                            self.push_update(false);
+                        }
+                    }
+                    "fps_overlay" => {
+                        if matches!(value.as_str(), "off" | "tl" | "tr" | "bl" | "br") {
+                            self.settings.fps_overlay = value.clone();
+                            self.push_update(false);
+                        }
+                    }
+                    "convert_dest" => {
+                        if matches!(value.as_str(), "source" | "folder") {
+                            self.settings.convert_dest = value.clone();
+                            self.push_update(false);
+                        }
+                    }
+                    "convert_codec" => {
+                        if matches!(value.as_str(), "auto" | "av1" | "hevc" | "h264") {
+                            self.settings.convert_codec = value.clone();
+                            self.push_update(false);
+                        }
+                    }
+                    "convert_quality" => {
+                        if matches!(value.as_str(), "high" | "balanced" | "small") {
+                            self.settings.convert_quality = value.clone();
+                            self.push_update(false);
+                        }
+                    }
+                    "convert_image_format" => {
+                        if matches!(value.as_str(), "keep" | "png" | "jpg") {
+                            self.settings.convert_image_format = value.clone();
+                            self.push_update(false);
+                        }
+                    }
+                    "theme" => {
+                        if matches!(value.as_str(), "light" | "dark" | "contrast") {
+                            self.settings.theme = value.clone();
+                            self.push_update(false);
+                        }
+                    }
+                    "notifications" => {
+                        if matches!(value.as_str(), "all" | "errors" | "none") {
+                            self.settings.notifications = value.clone();
+                            self.push_update(false);
+                        }
+                    }
+                    "process_priority" => {
+                        if matches!(value.as_str(), "normal" | "above_normal" | "high") {
+                            self.settings.process_priority = value.clone();
+                            winutil::set_own_priority(&self.settings.process_priority);
+                            self.push_update(false);
+                        }
+                    }
+                    "menu_scale" => {
+                        if let Ok(v) = value.parse::<f32>() {
+                            let v = v.clamp(0.6, 2.0);
+                            if (v - self.settings.menu_scale).abs() > 1e-4 {
+                                self.settings.menu_scale = v;
+                                self.push_update(false);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -4063,6 +5033,60 @@ impl UiApp {
                         "convert" => {
                             self.notify("File conversion is not available in the Rust build yet");
                         }
+                        "shot_dir" | "record_dir" | "convert_dir" => {
+                            let owner = self.hwnd as *mut std::ffi::c_void;
+                            let title = match key.as_str() {
+                                "shot_dir" => "Screenshot folder",
+                                "record_dir" => "Recording folder",
+                                _ => "Conversion folder",
+                            };
+                            if let Some(dir) = winutil::pick_folder(owner, title) {
+                                match key.as_str() {
+                                    "shot_dir" => self.settings.screenshot_dir = dir,
+                                    "record_dir" => self.settings.recording_dir = dir,
+                                    _ => self.settings.convert_dir = dir,
+                                }
+                                self.push_update(false);
+                            }
+                        }
+                        "diagnostics" => {
+                            let dir = self.app_dir.join("diagnostics");
+                            let _ = std::fs::create_dir_all(&dir);
+                            for name in [
+                                "NeuralScreen-rs.log",
+                                "NeuralScreen-ui.log",
+                                "ns_fg_patch.log",
+                                "config.json",
+                            ] {
+                                let src = self.app_dir.join(name);
+                                if src.is_file() {
+                                    let _ = std::fs::copy(&src, dir.join(name));
+                                }
+                            }
+                            let info = format!(
+                                "NeuralScreenRust {}\nGPU: {}\nNR runtime: {}\nphase: {}\nNR ready: {}\nFG active: {}\nerror: {:?}\nfg_error: {:?}\n",
+                                APP_VERSION,
+                                self.state.lock().map(|s| s.status.gpu_name.clone()).unwrap_or_default(),
+                                self.state.lock().map(|s| s.status.nr_runtime.clone()).unwrap_or_default(),
+                                self.state.lock().map(|s| s.status.phase.clone()).unwrap_or_default(),
+                                self.state.lock().map(|s| s.status.nr_ready).unwrap_or(false),
+                                self.state.lock().map(|s| s.status.fg_active).unwrap_or(false),
+                                self.state.lock().map(|s| s.status.error.clone()).unwrap_or(None),
+                                self.state.lock().map(|s| s.status.fg_error.clone()).unwrap_or(None),
+                            );
+                            let _ = std::fs::write(dir.join("info.txt"), info);
+                            self.notify(format!("Diagnostic package: {}", dir.display()));
+                        }
+                        "diagnostics_open" => {
+                            let _ = Command::new("explorer").arg(&self.app_dir).spawn();
+                            self.notify("Opened diagnostic package folder");
+                        }
+                        "channel" => {
+                            let _ = Command::new("rundll32")
+                                .args(["url.dll,FileProtocolHandler", CHANNEL_URL])
+                                .spawn();
+                            self.notify("Opened in browser");
+                        }
                         _ => {}
                     }
                 }
@@ -4075,7 +5099,11 @@ impl UiApp {
                     self.notify("Opened in browser");
                 }
                 "gear" => {
-                    self.notify("Settings page is not part of the Rust build yet");
+                    self.page = Page::Settings;
+                    self.settings_tab = 0;
+                    self.scroll = 0;
+                    self.open_choice = None;
+                    self.capturing = None;
                 }
                 "mini" => {
                     self.settings.menu_mini = !self.settings.menu_mini;
@@ -4097,6 +5125,11 @@ impl UiApp {
             HKind::Action { .. } => {
                 if key == "exit" {
                     let _ = self.tx.send(EngineCommand::Quit);
+                } else if key == "back" {
+                    self.page = Page::Main;
+                    self.scroll = 0;
+                    self.open_choice = None;
+                    self.capturing = None;
                 }
             }
             HKind::Info { .. } => {}
@@ -4181,8 +5214,41 @@ impl UiApp {
             }
         }
 
-        // Mouse wheel.
-        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+        // Hotkey rebinding capture. The overlay is never foreground, so egui
+        // never receives keyboard events here; winutil polls GetAsyncKeyState
+        // for the next non-modifier key edge and swallows nothing.
+        if let Some(cmd) = self.capturing.clone() {
+            if let Some(ev) = winutil::poll_hotkey_key() {
+                match ev {
+                    winutil::CapturedKey::Clear => {
+                        self.settings.hotkeys.insert(cmd.clone(), "none".to_string());
+                        self.capturing = None;
+                        self.apply_hotkeys();
+                        self.push_update(false);
+                        changed = true;
+                    }
+                    winutil::CapturedKey::Binding(text) => {
+                        if crate::hotkeys::parse_binding(&text).is_some() {
+                            self.settings.hotkeys.insert(cmd.clone(), text);
+                            self.capturing = None;
+                            self.apply_hotkeys();
+                            self.push_update(false);
+                            changed = true;
+                        } else {
+                            self.notify("key combination not recognised");
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mouse wheel. The overlay never becomes the foreground window, so
+        // Windows sends wheel messages elsewhere; winutil's low-level hook
+        // captures them while the cursor is over the open panel. egui input is
+        // still added for completeness (e.g. touchpad sources that do arrive).
+        let hook_delta = winutil::take_wheel_delta();
+        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y) + hook_delta as f32 / 3.0;
         if scroll_y.abs() > 0.1 {
             let steps = ((scroll_y.abs() / 40.0).ceil() as i32).max(1)
                 * if scroll_y > 0.0 { 1 } else { -1 };
@@ -4196,6 +5262,10 @@ impl UiApp {
                             .clamp(0, lay.max_scroll);
                         changed = true;
                     }
+                } else {
+                    self.scroll = (self.scroll - steps * gfx.u(48))
+                        .clamp(0, lay.max_scroll);
+                    changed = true;
                 }
             }
         }
@@ -4239,6 +5309,25 @@ impl UiApp {
                         self.drag = Drag::Height {
                             start_y: p.y as i32,
                             base,
+                        };
+                    }
+                    Hover::Scroll => {
+                        if !lay.scroll_thumb.contains(p.x, p.y) {
+                            let travel =
+                                (lay.scroll_track.h - lay.scroll_thumb.h).max(1) as f32;
+                            let frac = ((p.y - lay.scroll_track.y as f32
+                                - lay.scroll_thumb.h as f32 / 2.0)
+                                / travel)
+                                .clamp(0.0, 1.0);
+                            let ns = (lay.max_scroll as f32 * frac).round() as i32;
+                            if ns != self.scroll {
+                                self.scroll = ns.clamp(0, lay.max_scroll);
+                                changed = true;
+                            }
+                        }
+                        self.drag = Drag::Scroll {
+                            start_y: p.y as i32,
+                            base: self.scroll,
                         };
                     }
                     Hover::Title => {
@@ -4306,6 +5395,19 @@ impl UiApp {
                             changed = true;
                         }
                     }
+                    Drag::Scroll { start_y, base } => {
+                        let travel =
+                            (lay.scroll_track.h - lay.scroll_thumb.h).max(1) as f32;
+                        let ns = (base as f32
+                            + ((p.y as i32 - start_y) as f32 / travel)
+                                * lay.max_scroll as f32)
+                            .round() as i32;
+                        let ns = ns.clamp(0, lay.max_scroll);
+                        if ns != self.scroll {
+                            self.scroll = ns;
+                            changed = true;
+                        }
+                    }
                     Drag::None => {}
                 }
             }
@@ -4332,6 +5434,7 @@ impl UiApp {
                     }
                     self.push_update(false);
                 }
+                Drag::Scroll { .. } => {}
                 Drag::None => {}
             }
             changed = true;
@@ -4426,6 +5529,9 @@ impl eframe::App for UiApp {
                     app.opt_index,
                     app.renaming.as_deref(),
                     &app.rename_text,
+                    app.page,
+                    app.settings_tab,
+                    app.capturing.as_deref(),
                 )
             };
             (lay, g, palette(&app.settings.theme))
@@ -4442,6 +5548,8 @@ impl eframe::App for UiApp {
                         Hover::Grip
                     } else if matches!(self.drag, Drag::Height { .. }) {
                         Hover::Edge
+                    } else if matches!(self.drag, Drag::Scroll { .. }) {
+                        Hover::Scroll
                     } else {
                         hit_test(&lay1, p.x, p.y)
                     }
@@ -4455,9 +5563,11 @@ impl eframe::App for UiApp {
         if menu_open {
             changed = self.handle_events(ctx, &lay1, &gfx, ptr, &hover1);
         }
-        // Sync scroll clamp from layout.
-        if self.scroll != lay1.scroll {
-            self.scroll = lay1.scroll;
+        // Clamp scroll into the valid range WITHOUT discarding changes made by
+        // handle_events (wheel / scrollbar drag) this frame.
+        let clamped = self.scroll.clamp(0, lay1.max_scroll);
+        if self.scroll != clamped {
+            self.scroll = clamped;
         }
 
         // Rebuild layout after any state change so the frame shows it now.
@@ -4466,8 +5576,9 @@ impl eframe::App for UiApp {
         } else {
             (lay1, gfx, pal)
         };
-        if self.scroll != lay2.scroll {
-            self.scroll = lay2.scroll;
+        let clamped2 = self.scroll.clamp(0, lay2.max_scroll);
+        if self.scroll != clamped2 {
+            self.scroll = clamped2;
         }
         let hover2 = if menu_open {
             match ptr {
@@ -4478,6 +5589,8 @@ impl eframe::App for UiApp {
                         Hover::Grip
                     } else if matches!(self.drag, Drag::Height { .. }) {
                         Hover::Edge
+                    } else if matches!(self.drag, Drag::Scroll { .. }) {
+                        Hover::Scroll
                     } else {
                         hit_test(&lay2, p.x, p.y)
                     }
@@ -4494,6 +5607,7 @@ impl eframe::App for UiApp {
                 Hover::Title => egui::CursorIcon::Move,
                 Hover::Grip => egui::CursorIcon::ResizeNwSe,
                 Hover::Edge => egui::CursorIcon::ResizeVertical,
+                Hover::Scroll => egui::CursorIcon::Default,
                 Hover::Icon(_) | Hover::Option(_) | Hover::Item(_) => {
                     egui::CursorIcon::PointingHand
                 }
@@ -4521,6 +5635,7 @@ impl eframe::App for UiApp {
                         matches!(self.drag, Drag::MovePanel { .. }),
                         matches!(self.drag, Drag::Scale { .. }),
                         matches!(self.drag, Drag::Height { .. }),
+                        matches!(self.drag, Drag::Scroll { .. }),
                     );
                     visible = Some(lay2.panel);
                 } else if let Some(br) = draw_badge(
