@@ -1,0 +1,320 @@
+# NueralScreenRust — NeuralScreen Rust rewrite + DLSS Frame Generation on RTX 20/30/40/50
+
+**Distributers: DeepAi and DeepSeek V4.1 Flash 1214**
+
+This folder is a standalone, clean-room **Rust rewrite** of NeuralScreen v2.7.3's
+frontend, talking to the original compiled C++ worker/runtimes, with an in-memory
+patch that makes **DLSS Frame Generation (DLSS-G) work on RTX 20-series (Turing,
+sm_75), RTX 30-series (Ampere, sm_86), and keeps RTX 40/50 (Ada sm_89 / Blackwell
+sm_120) working natively**. Verified on an RTX 3090 (sm_86, driver 621.47).
+
+The overlay menu is a faithful reproduction of the original NeuralScreen menu
+(`app/overlay_ui.py` + `app/display.py`): same palette (light/dark/contrast),
+IBM Plex Sans/Mono faces, 1440p base units, status line, state tiles, FG
+multiplier group, profile drop-down, sliders with number cells and rulers,
+fold-outs (Network, Fine tuning, Camera, Colour, Source and comparison), action
+strip, danger footer, collapsed bar, rate badge and alerts.
+
+```
+NeuralScreenRust.exe      Rust frontend: original-style overlay menu, hotkeys, worker protocol
+ns_fg_patch.dll       Injected into the worker: DLSS-G sm_89 PTX -> local SM (sm_75/sm_86)
+native\               Copy the original worker + NVIDIA runtimes here from NeuralScreen v2.7.3
+  (NOT redistributed in this repository: NVIDIA proprietary binaries, >100 MB)
+  nvngx.dll           The C++ worker (must keep this exact filename for NGX Init_Ext)
+  nvngx_dlssnr.dll    NR runtime 310.8 (universal, works on Ampere via worker's arch spoof)
+  nvngx_dlssg.dll     DLSS-G 310.9.16 (patched in memory on RTX 20/30)
+  libraries\          BYO NR runtime 310.9.16 (tried only with NS_NR_PREFER_BYO=1)
+  Spout.dll, ...      Kept for completeness (unused by this frontend)
+fonts\                IBM Plex Sans/Mono (OFL) — the original menu's shipped faces
+config.json           Active configuration (compatible with the Python config keys)
+config.default.json   Original defaults
+```
+
+The desktop build also installs `NeuralScreenRust.exe` and a `NeuralScreenRust.lnk`
+shortcut on the Desktop; the exe finds `C:\Users\<name>\Downloads\NeuralScreen-Rust`
+automatically for its `native\` folder and config.
+
+## Quick start
+
+1. Double-click `NeuralScreenRust.exe`.
+2. The menu opens on start (Num2 toggles it). Frame Generation is already enabled
+   in the supplied `config.json` (`frame_generation: true`, `frame_multiplier: 2`).
+3. The worker needs roughly 5 seconds to initialize NGX and ~120 warm-up frames
+   (about 3-4 seconds at 1080p). After that the status line shows `processing`
+   with `NR`/`FG` readings (e.g. `FG 79 (40.2)`), and the FG tile shows `×2`.
+4. Close the menu with **Num2** (or the `—` minimise icon in the title bar).
+   While the menu is closed the overlay draws nothing unless `fps_overlay` is set
+   to a corner (`tl`/`tr`/`bl`/`br`) in `config.json`; the rate badge is click-
+   through and excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`), so the
+   worker's desktop capture and Frame Generation see the real desktop.
+5. Use the `mini` icon in the title bar to collapse the menu into the compact
+   top bar; the same icon expands it again.
+
+> **Num Lock must be ON** for the numpad hotkeys (Num1/Num2/Num4/Num6/Num7), the
+> same requirement as the original NeuralScreen v2.7.3.
+
+### Hotkeys
+
+| Key | Action |
+| --- | --- |
+| `Num1` | Toggle Neural Rendering (NR) on/off |
+| `Num2` | Show/hide menu (menu is interactive; outside the panel clicks pass through) |
+| `Num4` / `Num6` | Menu scale down / up (persisted in config) |
+| `Num7` | Toggle DLSS Frame Generation on/off |
+| `Ctrl+Alt+Q` | Quit (gracefully shuts the worker down) |
+
+Hotkeys use `RegisterHotKey` plus a `GetAsyncKeyState` polling fallback, matching
+the original design so keys still work when a game grabs the keyboard.
+
+### Menu controls
+
+- **Status line**: state dot, `processing` / `frame generation` / `not
+  processing`, GPU name, right-anchored mono readings (`NR`, `FG`).
+- **Tiles**: `NR`, `FG` (shows the live multiplier ×n or Off), `Boost`, `Camera`.
+- **DLSS 4.5 FG**: multiplier group ×2..×6; picking a step turns FG on. When
+  **FG matched to the display** is on, the hint under the row shows
+  `matched to the display: xN (up to xM)` and the tile shows the step actually
+  in force; the chosen multiplier is the ceiling.
+- **Profile**: built-in profiles (`Faithful`, `Natural`, `Strong / Cinematic`,
+  `Extreme / Overdrive`) plus saved presets, with a `modified — revert` link.
+- **Intensity** slider with the profile default mark.
+- **Network** fold: protect the interface in FG (worker `GRAY` luminance channel
+  + the original 320x180 still-interface detector, rectangles sent to the worker
+  via `UIRC`), FG Lite (preset C), FG matched to the display (ported
+  `fg_auto.py`: `best_multiplier` + `Chooser` with 4 s first hold / 2 s hold /
+  1.10 keep margin / 5 fps floor, refresh rate from `EnumDisplaySettingsW`, source
+  rate from `OUT_STATUS_FRESH` replies, ceiling lowered live), frame limit
+  (30/60/custom/unlimited + custom slider), NR
+  resolution slider and NR passes (1–4) under Boost, plus **Own set for passes
+  2+** (per-pass style and intensity/tone/structure/skin sliders, sent live via
+  `PPRM`/`PAAP`) when passes ≥ 2.
+- **Fine tuning** fold: Model (Default/Natural/Cinematic), NR preset (Auto/A/B
+  on the libraries runtime, or `one model` on the bundled 310.8 runtime), Local
+  tone, Local structure, Skin structure, Save/Delete/Rename preset.
+- **Camera** fold: Fisheye, field of view, webcam noise, vignette, chromatic
+  aberration, small sensor, soft corners (sent live via `LENS`/`LNAK`).
+- **Colour** fold: saturation, exposure, contrast, warmth, tint (sent via `LENS`).
+- **Source and comparison** fold: Fullscreen/Window mode, Before/after wipe
+  (`split` flag in `FRM1`).
+- **Action strip**: Screenshot, Record, Convert (visual parity; see limitations).
+- **Footer**: Quit and unload from memory (danger action).
+- Sliders step in 0.05 units (whole fps/degrees where appropriate), title bar
+  drags the panel, corner grip scales it, bottom edge resizes height, and the
+  wheel scrolls long fold-outs; fold state, scale, offsets, theme and lens/colour
+  settings persist in `config.json`.
+
+### Command line
+
+```
+NeuralScreenRust.exe [--app-dir DIR] [--config FILE] [--headless SECONDS] [--version]
+```
+
+`--headless N` runs the engine without the GUI for N seconds and prints status
+lines (also written to `headless-status.log` in the app directory); useful for
+diagnostics and automated tests.
+
+Logs (in the app directory):
+- `NeuralScreen-rs.log` — Rust frontend + full worker stderr
+- `ns_fg_patch.log` — hook install, detected local SM and each fatbin retargeted
+
+### Environment variables
+
+- `NS_NR_PREFER_BYO=1` — prefer `native\libraries\nvngx_dlssnr.dll` (310.9.16)
+  over the bundled 310.8 runtime. On Ampere the worker rejects it and falls back
+  to the bundled universal runtime on its own.
+- `NS_RS_ALLOW_CAPTURE=1` — **debug only**: do not hide the overlay from screen
+  capture (for taking UI screenshots). Leave unset for normal use.
+- `NS_FG_TARGET_SM=75|86` — force the DLSS-G PTX retarget SM (default is read
+  from the local CUDA device; falls back to sm_75 if CUDA is unavailable).
+- `NS_FG_PATCH_DEBUG=0` — silence the patch log (default is enabled by the app).
+- Worker-side variables inherited from the original worker are still honoured
+  (`NS_NR_SMALL`, `NS_NR_RESIDUAL`, `NS_NR_PRESET`, `NS_ARCH_SPOOF=0`,
+  `NS_NR_NO_BYO=1`). The Rust engine sets `NS_NR_NO_BYO=1` by default.
+
+## How the original works (reverse-engineering summary)
+
+NeuralScreen v2.7.3 is a Python frontend plus a compiled C++ worker:
+
+- `native\nvngx.dll --live` is the worker (`dlss5-feed-host64`). It loads the
+  NVIDIA NGX runtimes, creates a standalone D3D12 device, captures the desktop
+  with Desktop Duplication (DDA), runs DLSS NR (feature 18) and optionally DLSS-G,
+  and presents the result in its own topmost overlay window.
+- Communication is a little-endian binary protocol over stdin/stdout:
+  - `HEADER` (`<10I4f2I`, magic `'D5V3'` = `0x33563544`) → `CACK` (`<4Iq`)
+  - `MOTS` → `MACK`, `WNDO` → `WACK`, `DDA1` → `DACK`
+  - `RNSZ` (live NR resolution/parameter resize, same 64-byte layout) → `RACK`
+  - `PPRM` (`<4I4fq`: magic, flags, style, auto_mask, 4 floats, pts) → `PAAP`:
+    per-pass NR parameters for passes 2..N (enabled flag `0x1`)
+  - `LENS` (`<IIffqffffff` + pad = 48 bytes) → `LNAK`: camera/colour grading
+    (flags: on `0x1`, bend `0x2`, soft 6 bits <<2, vignette <<8, aberration <<16,
+    sensor <<24; fov/noise + saturation/exposure/contrast/warmth/tint)
+  - `GRAY` (`<4Iq64s`) → `GACK`: reverse luminance mapping the worker writes
+    the 320x180 desktop downsample into (used by FG interface protection).
+  - `UIRC` (`<4Iq128H`, no reply): up to 32 still-interface rectangles in
+    1/65535ths of the frame; the worker shows the real frame's pixels there.
+  - per-frame `FRM1` (`<4Iq`) → `OUT1` (`<5Iq`: magic, index, status, bytes,
+    ngx_result, pts). Status bits: OK=1, FRESH=2, SCENE=4, SCENE_CUT=8. In DDA
+    + worker-present + `NO_COLOR` mode no pixels travel; `OUT1` carries status
+    only (`ngx_result=0` means success; only `0xBAD00000`-range values are NGX
+    errors).
+  - Frame flags used: `NO_COLOR=0x8`, `BYPASS=0x10`, `SPLIT=0x20` (fraction in
+    bits 16..31), `MOTION_SMALL=0x4`, `WORKER_SCENE=0x4000`, `EARLY_REPLY=0x2000`,
+    FG explicit `0x800`, FG on `0x100`, multiplier `(mult-2)<<9`, high multiplier
+    bit `0x8000`, FG Lite `0x40`.
+- **NR on Ampere**: the worker patches `NvAPI_GPU_GetArchInfo` in its own
+  process, spoofing Ampere arch `0x170` to Blackwell `0x1B0`, so the leaked
+  universal NR runtime 310.8 (`native\nvngx_dlssnr.dll`) creates feature 18 on
+  sm_86. The Rust frontend keeps this behaviour by using the bundled runtime
+  (`NS_NR_NO_BYO=1`); the worker logs `architecture 0x170 (spoofed ...)`.
+
+## How DLSS Frame Generation works on RTX 20/30/40/50
+
+Root cause found by disassembling `nvngx_dlssg.dll` and tracing the NGX/D3D12
+calls from the worker (RTX 30):
+
+- The DLSS-G 310.9.16 runtime's fatbins contain sm_86 cubins only for the small
+  DL net kernels. The **optical-flow, blend, and menu kernels have no sm_86 cubin**
+  — only sm_89 / sm_120 ELF cubins plus embedded PTX (some packpayloads are
+  LZ4/quicklz-compressed; the sm_89 PTX is found in the raw payload).
+- On an Ampere GPU the driver's `NvAPI_D3D12_CreateCuModule` (nvapi query
+  interface id `0xAD1A677D`) is asked to load those fatbins. Since there is no
+  compatible cubin and the PTX target is `sm_89`, the driver returns `-1`:
+  `NGXCubinD3D12::CreateKernel ... failed` → `CreateFeature` returns
+  `0xBAD00002` (PlatformError) → Frame Generation falls back to off.
+
+Fix (`ns_fg_patch.dll`, injected into the worker before NGX initializes):
+
+1. Hook `nvapi64.dll!nvapi_QueryInterface` (12-byte prologue copied into a
+   trampoline, replaced with `mov rax, hook_qi; jmp rax`).
+2. For QI id `0xAD1A677D`, return a wrapper around the real
+   `NvAPI_D3D12_CreateCuModule`.
+3. Determine the local GPU compute capability at runtime via `nvcuda.dll`
+   (`cuDeviceGetAttribute` SM major/minor; `NS_FG_TARGET_SM` overrides). On
+   RTX 20 -> sm_75, RTX 30 -> sm_86; on RTX 40/50 (sm ≥ 89) the hook passes
+   every fatbin through untouched.
+4. For sm < 89: parse each fatbin (`50 ED 55 BA`, 16-byte header, entries with
+   kind 1=PTX / 2=ELF cubin). If there is no compatible cubin (`e_flags` ≤
+   target SM), rebuild a single-entry fatbin from the embedded `sm_89` PTX:
+   - set the fatbin entry header's SM architecture word at `+28` to the target,
+   - rewrite `.target sm_89` → `.target sm_NN` in the PTX text,
+   - pass the new buffer to the real driver call (buffers kept alive for the
+     process lifetime).
+5. The NVIDIA driver JIT-compiles the retargeted PTX for the local GPU.
+   On RTX 3090: `Init_Ext -> 0x00000001`, `2x enabled at 1920x1080, format=28`,
+   60+ DLSS-G fatbins retargeted to sm_86, generated frames presented.
+
+Nothing on disk is modified; the patch lives only in the worker process memory.
+On Ada/Blackwell the native cubins exist, so the patch is a no-op. RTX 20/40/50
+code paths are selected dynamically; only sm_86 hardware was available to test
+here (RTX 3090).
+
+### Verified on this machine (RTX 3090, 24 GB, compute 8.6, driver 621.47)
+
+- `[fg] CreateFeature failed 0xBAD00002` before the fix; after the fix:
+- `[fg] Init_Ext -> 0x00000001`
+- `[fg] 2x enabled at 1920x1080, format=28; flat depth and estimated motion (experimental)`
+- `[fg] displayed 69.3 FPS (real + generated, 2x); experimental flat-depth guides`
+- combined NR + FG: `[pure] direct feature 18 ready: 1248x702 preset=0 result=0x00000001`
+  and per-pass `PPRM: passes 2+ get style 1, ...` / `PAAP ok=1` with 2 NR passes.
+
+### Tested feature matrix (Rust rewrite, 360 Hz 1920x1080 monitor + RTX 3090)
+
+- Baseline NR + FG ×2: `[fg] 2x enabled`, displayed ~48 FPS from a 24 FPS desktop.
+- FG ×3 with NR off (`BYPASS`): `[fg] displayed ~68 FPS (3x)`.
+- FG Lite: `[fg] ... lite (preset C)`.
+- **FG matched to the display**: ceiling ×6, ×4, ×2 all pick the ceiling on a
+  360 Hz display for a ~24 fps source (×6 gives ~95-100 FPS displayed; ×4 gives
+  ~80-84 FPS). Live lowering ×6 → ×4 → ×2 switches the worker immediately
+  (`[fg] UI: on, 4x` / `[rs] FG matched to the display: x4 ...`) and the UI hint
+  updates; toggling match off goes back to the chosen step.
+- **Protect the interface in FG**: `GRAY` mapping created and accepted
+  (`[video] GRAY OK (320x180)`); UIRC rectangles reach the worker
+  (`[fg] interface protection: N rectangle(s)`); toggling off sends the final
+  empty list and stops.
+- NR passes 1–4 + per-pass params (`PPRM`/`PAAP`): RNSZ builds the cascade
+  (`NR cascade built: asked=3 effective=3 allocated=3`), and at 1:1 work size
+  the worker reports the known "lower the processing resolution" guidance.
+- Resolution slider (`work_scale` 1.0 → 0.45): worker restarts and builds
+  `864x486`, NR passes 2 becomes `effective=2`.
+- Camera/colour (`LENS`/`LNAK`): all fields logged on, live profile switches via
+  `RNSZ`; frame limit custom 15 caps source to ~15 fps and FG ×2 displays ~30.
+- Overlay: zero DDA resets, z-guard stays `hud-on-top`/client-owned, tray icon
+  and taskbar helper window created, no flicker or black screen.
+
+## Rust rewrite structure
+
+```
+neuralscreen-rs/
+  Cargo.toml                      workspace: ns_fg_patch + neuralscreen
+  crates/ns_fg_patch/             cdylib: nvapi QI hook + fatbin->local-SM patcher
+  crates/neuralscreen/
+    src/main.rs                   CLI, app_dir/config resolution, eframe startup
+    src/config.rs                 config.json compatibility, profiles, presets,
+                                  menu state, lens/colour, per-pass parameters
+    src/protocol.rs               worker binary protocol pack/unpack (FRM1/OUT1,
+                                  RNSZ/PPRM/LENS/GRAY/UIRC)
+    src/engine.rs                 worker spawn, DLL injection, handshake, frame loop,
+                                  RNSZ/PPRM/LENS/GRAY/UIRC live updates, split flag,
+                                  FG match-display chooser, FG auto-off, stderr parser
+    src/fg_auto.rs                port of app/fg_auto.py: best_multiplier, Chooser,
+                                  refresh_hz (MonitorFromWindow + EnumDisplaySettingsW)
+    src/ui_protect.rs             port of app/ui_protect.py: tiled still-interface
+                                  detector and rectangle merging for UIRC
+    src/ui.rs                     original-style custom-painted egui overlay
+                                  (IBM Plex fonts, themes, layout, input, alerts)
+    src/taskbar.rs                taskbar helper window + system tray icon/menu
+    src/winutil.rs                DLL injection, job object, layered chroma-key
+                                  overlay window, WndProc hit-testing, z-guard
+    src/hotkeys.rs                global hotkeys + polling fallback
+```
+
+Build from source (Rust 1.100+, MSVC toolchain on Windows):
+
+```powershell
+cd neuralscreen-rs
+cargo build --workspace --release
+# then copy target\release\NeuralScreenRust.exe, target\release\ns_fg_patch.dll
+# and the fonts\ folder into a folder containing the original native\ directory
+# and config files.
+```
+
+The frontend uses eframe/egui 0.32 (glow) on a full-screen layered window
+(`WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, plus `WS_EX_TRANSPARENT`
+when the menu is closed) with a magenta chroma key and `GetWindowDisplayAffinity`
+`WDA_EXCLUDEFROMCAPTURE` (unless `NS_RS_ALLOW_CAPTURE=1`). It never calls
+`SetForegroundWindow` or `SetWindowRgn`; clicks outside the panel return
+`HTTRANSPARENT` and `WM_MOUSEACTIVATE` returns `MA_NOACTIVATE`, which avoids the
+DWM full-screen optimisations that caused Desktop Duplication resets. The HWND is
+published to the worker as `NS_HUD_HWND`, so the worker presents its picture
+below the panel. A z-guard ported from `display.py` checks the topmost real
+window every 15 ticks and logs `[z] hud-on-top` / `picture-above-hud` /
+`foreign-above-hud` / `nothing-covers`, without fighting the worker for z-order.
+The taskbar helper window and tray icon are created by `taskbar.rs` (left click
+toggles the menu, right click opens Open/Close menu, NR, FG and Quit).
+
+## Known limitations / differences from the original Python frontend
+
+This rewrite focuses on the core NR + Frame Generation pipeline, the RTX 20–50
+FG fix and a faithful main overlay menu. The following original features are not
+implemented yet in this frontend:
+
+- the gear/settings page (tabs CAPTURE / RECORDING / PROGRAM / HOTKEYS), theme/
+  language/frame-counter selectors (values can still be edited in `config.json`,
+  and the UI honours `theme` and `fps_overlay`), notifications, process priority,
+  custom hotkey rebinding;
+- recording, screenshots, file conversion, one-window mode, Spout output, HDR,
+  audio recording (the action cells show the original labels and give an alert;
+  the worker-side features remain present but unused). The taskbar/tray helper IS
+  implemented;
+- the Python frontend's full 12-language i18n (the menu uses the English strings);
+- CPU/shared-memory pixel path (`capture_in_worker: false` or
+  `worker_present: false` is rejected with a clear error; the app always uses the
+  worker's DDA capture + worker overlay presentation, which is the original
+  default and required for the tested FG path);
+- `NS_NR_PREFER_BYO=1` with the 310.9.16 NR runtime falls back to bundled 310.8
+  on Ampere as in the original; NR passes, per-pass parameter sets and live RNSZ
+  resizing are supported.
+
+Bundled `native\` files are NVIDIA/proprietary components from the user's
+NeuralScreen v2.7.3 copy and remain subject to their original licenses; they are
+included here only to make this local rewrite directly runnable.
