@@ -5607,9 +5607,15 @@ impl UiApp {
             }
         }
 
-        let pressed = ctx.input(|i| i.pointer.primary_pressed());
-        let down = ctx.input(|i| i.pointer.primary_down());
-        let released = ctx.input(|i| i.pointer.primary_released());
+        let (pressed, down, released) = if let Some(pi) = winutil::take_pointer_input() {
+            (pi.pressed, pi.down, false)
+        } else {
+            (
+                ctx.input(|i| i.pointer.primary_pressed()),
+                ctx.input(|i| i.pointer.primary_down()),
+                ctx.input(|i| i.pointer.primary_released()),
+            )
+        };
 
         if pressed {
             if let Some(p) = ptr {
@@ -5838,7 +5844,15 @@ impl eframe::App for UiApp {
         };
         let pal = palette(&self.settings.theme);
 
-        let ptr = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+        let ptr_egui = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+        let ppp = ctx.pixels_per_point();
+        let ptr = if menu_open {
+            winutil::cursor_client_pos()
+                .map(|(x, y)| egui::pos2(x / ppp, y / ppp))
+                .or(ptr_egui)
+        } else {
+            ptr_egui
+        };
         let recompute = |app: &UiApp, ctx: &egui::Context| -> (Layout, Gfx, Palette) {
             let g = Gfx {
                 ctx: ctx.clone(),

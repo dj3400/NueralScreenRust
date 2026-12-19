@@ -158,10 +158,12 @@ off.
     compatibility) plus Create/Open diagnostic package and channel link.
 - Sliders step in 0.05 units (whole fps/degrees where appropriate), title bar
   drags the panel, corner grip scales it, bottom edge resizes height. **Mouse
-  wheel scrolling and scrollbar clicking/dragging now work** even though the
-  overlay is never the foreground window: a low-level `WH_MOUSE_LL` hook in
-  `winutil.rs` captures wheel input over the open panel and feeds it to the
-  layout, alongside the visible draggable scrollbar. Fold state, scale, offsets,
+  wheel scrolling, tile/button clicks and dragging now work** even though the
+  overlay is never the foreground window and fullscreen games can hold mouse
+  capture: a low-level `WH_MOUSE_LL` hook in `winutil.rs` captures wheel and
+  left-button input over the open panel, feeds cursor position/button state to
+  the layout, and swallows the physical click so it does not leak into the
+  game underneath. Fold state, scale, offsets,
   theme, language, hotkey overrides, settings-page options and lens/colour
   settings persist in `config.json`.
 

@@ -10,7 +10,8 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, SetWindowsHookExW, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_MOUSEWHEEL,
+    CallNextHookEx, GetCursorPos, SetWindowsHookExW, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEWHEEL,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -74,6 +75,8 @@ static CAPTURE_ALLOWED: OnceLock<bool> = OnceLock::new();
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static WHEEL_HOOK: AtomicIsize = AtomicIsize::new(0);
+static HOOK_DOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_PRESS: AtomicBool = AtomicBool::new(false);
 static HOTKEY_DOWN: AtomicU32 = AtomicU32::new(0);
 static WORKER_PID: AtomicU32 = AtomicU32::new(0);
 static HIDE_OVERLAY_FROM_CAPTURE: AtomicBool = AtomicBool::new(true);
@@ -97,33 +100,89 @@ fn capture_allowed() -> bool {
 /// the menu is open and the cursor is over the panel, queue it for egui, and
 /// swallow it so the desktop/game underneath does not also scroll.
 unsafe extern "system" fn wheel_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && wparam as u32 == WM_MOUSEWHEEL && !PASSTHROUGH.load(Ordering::Relaxed) {
-        let left = MENU_LEFT.load(Ordering::Relaxed);
-        if left != i32::MIN {
-            let mut pt: POINT = std::mem::zeroed();
-            if GetCursorPos(&mut pt) != 0 {
-                let hwnd = OVERLAY_HWND.load(Ordering::Relaxed) as HWND;
-                if !hwnd.is_null() {
-                    ScreenToClient(hwnd, &mut pt);
-                }
-                if pt.x >= left
-                    && pt.x <= MENU_RIGHT.load(Ordering::Relaxed)
-                    && pt.y >= MENU_TOP.load(Ordering::Relaxed)
-                    && pt.y <= MENU_BOTTOM.load(Ordering::Relaxed)
-                {
-                    let info = &*(lparam as *const MSLLHOOKSTRUCT);
-                    let delta = ((info.mouseData >> 16) & 0xffff) as i16 as i32;
-                    let _ = WHEEL_ACCUM.fetch_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |v| Some(v.saturating_add(delta)),
-                    );
-                    return 1;
+    if code >= 0 {
+        let msg = wparam as u32;
+        // Always finish a left-click that we swallowed on button-down, even
+        // if the cursor moved outside the panel or the menu closed meanwhile;
+        // otherwise the foreground game/desktop would get a stray mouse-up.
+        if msg == WM_LBUTTONUP && HOOK_DOWN.load(Ordering::Relaxed) {
+            HOOK_DOWN.store(false, Ordering::Relaxed);
+            return 1;
+        }
+        if !PASSTHROUGH.load(Ordering::Relaxed) && (msg == WM_MOUSEWHEEL || msg == WM_LBUTTONDOWN) {
+            let left = MENU_LEFT.load(Ordering::Relaxed);
+            if left != i32::MIN {
+                let mut pt: POINT = std::mem::zeroed();
+                if GetCursorPos(&mut pt) != 0 {
+                    let hwnd = OVERLAY_HWND.load(Ordering::Relaxed) as HWND;
+                    if !hwnd.is_null() {
+                        ScreenToClient(hwnd, &mut pt);
+                    }
+                    if pt.x >= left
+                        && pt.x <= MENU_RIGHT.load(Ordering::Relaxed)
+                        && pt.y >= MENU_TOP.load(Ordering::Relaxed)
+                        && pt.y <= MENU_BOTTOM.load(Ordering::Relaxed)
+                    {
+                        if msg == WM_LBUTTONDOWN {
+                            // The overlay is never activated and a fullscreen
+                            // game in the foreground can hold mouse capture, so
+                            // Windows may route clicks to the game instead of
+                            // the panel. Swallow the physical click and feed it
+                            // to the overlay UI from the hook instead.
+                            HOOK_DOWN.store(true, Ordering::Relaxed);
+                            HOOK_PRESS.store(true, Ordering::Relaxed);
+                            return 1;
+                        }
+                        let info = &*(lparam as *const MSLLHOOKSTRUCT);
+                        let delta = ((info.mouseData >> 16) & 0xffff) as i16 as i32;
+                        let _ = WHEEL_ACCUM.fetch_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |v| Some(v.saturating_add(delta)),
+                        );
+                        return 1;
+                    }
                 }
             }
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+/// Current cursor position in the overlay's client coordinates (the overlay
+/// covers the primary screen, so this is always available even while a game
+/// holds mouse capture and winit stops receiving move/click messages).
+pub fn cursor_client_pos() -> Option<(f32, f32)> {
+    let hwnd = OVERLAY_HWND.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pt: POINT = unsafe { std::mem::zeroed() };
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return None;
+    }
+    unsafe {
+        ScreenToClient(hwnd, &mut pt);
+    }
+    Some((pt.x as f32, pt.y as f32))
+}
+
+pub struct PointerInput {
+    pub down: bool,
+    pub pressed: bool,
+}
+
+/// Synthetic left-button state captured by the low-level hook while the menu
+/// is open (works over mouse-capturing games too). Returns None if the hook
+/// is not installed, in which case the UI falls back to egui's own input.
+pub fn take_pointer_input() -> Option<PointerInput> {
+    if WHEEL_HOOK.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    Some(PointerInput {
+        down: HOOK_DOWN.load(Ordering::Relaxed),
+        pressed: HOOK_PRESS.swap(false, Ordering::Relaxed),
+    })
 }
 
 fn ensure_wheel_hook() {
