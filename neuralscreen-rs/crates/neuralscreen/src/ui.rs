@@ -4998,19 +4998,27 @@ impl UiApp {
         match &item.kind {
             HKind::Tile { .. } => match key.as_str() {
                 "rtx_vsr" => match crate::rtx_vsr::toggle() {
-                    Ok(s) => {
-                        if s.on() {
+                    Ok(outcome) => {
+                        let s = outcome.snapshot;
+                        let mut msg = if s.on() {
                             if s.value == 5 {
-                                self.notify("RTX Video Super Resolution on (Auto)");
+                                "RTX Video Super Resolution on (Auto)".to_string()
                             } else {
-                                self.notify(format!(
+                                format!(
                                     "RTX Video Super Resolution on ({})",
                                     s.value_text()
-                                ));
+                                )
                             }
                         } else {
-                            self.notify("RTX Video Super Resolution off");
+                            "RTX Video Super Resolution off".to_string()
+                        };
+                        if !outcome.browser_accel_fixed.is_empty() {
+                            let names = outcome.browser_accel_fixed.join("/");
+                            msg.push_str(&format!(
+                                " - enabled hardware acceleration in {names} (restart {names} to apply)"
+                            ));
                         }
+                        self.notify(msg);
                     }
                     Err(e) => self.notify(e),
                 },

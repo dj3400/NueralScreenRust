@@ -90,7 +90,11 @@ off.
   a driver-level video feature: it only affects video played in supported
   applications (browsers, VLC, etc.) and cannot be forced onto arbitrary
   captured windows by NeuralScreen; the tile controls NVIDIA's actual setting,
-  while NeuralScreen's own NR upscaling is controlled by the `NR` tile.
+  while NeuralScreen's own NR upscaling is controlled by the `NR` tile. It also
+  only runs on GPU-decoded/composited video that is displayed larger than its
+  source resolution, so enabling VSR automatically turns on hardware
+  acceleration in Chrome/Edge/Brave/Chromium when that preference was disabled
+  and tells you to restart the browser to apply it.
 - **Reflex 2** toggles NeuralScreen's low-latency worker
   mode (`reflex2` in `config.json`, default off) **live, without restarting the
   worker**: the worker CPU priority switch applies immediately and the next

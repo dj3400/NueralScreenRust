@@ -32,11 +32,13 @@ const SETTING_VSR_INFO: u32 = 0x318;
 const VSR_OFF: u32 = 0;
 const VSR_AUTO: u32 = 5;
 
-type InitFn = unsafe extern "system" fn() -> i32;
+// Exact ABI used by NVIDIA App's NvCplDisplayPlugin: NvCplApiInit(0, 0),
+// and a 64-bit size_t as the 5th argument of Get/SetSetting.
+type InitFn = unsafe extern "system" fn(u32, u32) -> i32;
 type GetSettingFn =
-    unsafe extern "system" fn(u32, *mut c_void, u32, *mut c_void, u32) -> i32;
+    unsafe extern "system" fn(u32, *mut c_void, u32, *mut c_void, usize) -> i32;
 type SetSettingFn =
-    unsafe extern "system" fn(u32, *mut c_void, u32, *mut c_void, u32) -> i32;
+    unsafe extern "system" fn(u32, *mut c_void, u32, *mut c_void, usize) -> i32;
 
 struct Backend {
     get: GetSettingFn,
@@ -47,6 +49,7 @@ struct BackendSlot {
     backend: Option<Backend>,
     last_attempt: Option<Instant>,
     last_poll: Option<Instant>,
+    last_accel_check: Option<Instant>,
 }
 
 static SLOT: OnceLock<Mutex<BackendSlot>> = OnceLock::new();
@@ -90,6 +93,7 @@ fn slot() -> MutexGuard<'static, BackendSlot> {
             backend: None,
             last_attempt: None,
             last_poll: None,
+            last_accel_check: None,
         })
     })
     .lock()
@@ -163,7 +167,7 @@ fn load_backend() -> Option<Backend> {
         let init: InitFn = unsafe { std::mem::transmute(init_p) };
         let get: GetSettingFn = unsafe { std::mem::transmute(get_p) };
         let set: SetSettingFn = unsafe { std::mem::transmute(set_p) };
-        let r = unsafe { init() };
+        let r = unsafe { init(0, 0) };
         if r != 0 {
             continue;
         }
@@ -227,6 +231,127 @@ fn refresh_backend(b: &Backend) -> Snapshot {
     snap
 }
 
+/// Enable Chromium hardware acceleration (Chrome/Edge/Brave/Chromium) when
+/// the user has it turned off. NVIDIA RTX Video Super Resolution only runs
+/// on GPU-decoded/GPU-composited video, so software-rendered browsers never
+/// trigger it even with the driver setting enabled. Returns the names of the
+/// browsers whose preference was changed. The new preference takes effect
+/// after the browser is restarted; the next toggle / poll repairs it again
+/// if a running browser overwrites the file on exit.
+pub fn fix_browser_acceleration() -> Vec<&'static str> {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn patch_json(path: &Path) -> bool {
+        let Ok(raw) = fs::read(path) else {
+            return false;
+        };
+        // Cheap pre-check: skip parsing big files that do not mention the pref.
+        if !raw
+            .windows(b"\"hardware_acceleration_mode\"".len())
+            .any(|w| w == b"\"hardware_acceleration_mode\"")
+        {
+            return false;
+        }
+        let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        let Some(obj) = root.as_object_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(mode) = obj.get_mut("hardware_acceleration_mode") {
+            if let Some(m) = mode.as_object_mut() {
+                if m.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                    m.insert("enabled".into(), serde_json::Value::Bool(true));
+                    changed = true;
+                }
+            } else if mode.as_bool() == Some(false) {
+                *mode = serde_json::Value::Bool(true);
+                changed = true;
+            }
+        }
+        if obj
+            .get("hardware_acceleration_mode_previous")
+            .and_then(|v| v.as_bool())
+            == Some(false)
+        {
+            obj.insert(
+                "hardware_acceleration_mode_previous".into(),
+                serde_json::Value::Bool(true),
+            );
+            changed = true;
+        }
+        if !changed {
+            return false;
+        }
+        let Ok(out) = serde_json::to_vec(&root) else {
+            return false;
+        };
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "prefs.json".into());
+        let tmp: PathBuf = path.with_file_name(format!("{file_name}.nsfix.tmp"));
+        if fs::write(&tmp, &out).is_ok() {
+            if fs::rename(&tmp, path).is_ok() {
+                return true;
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+        fs::write(path, &out).is_ok()
+    }
+
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let base = PathBuf::from(local);
+    let browsers: [(&'static str, PathBuf); 4] = [
+        (
+            "Chrome",
+            base.join("Google").join("Chrome").join("User Data"),
+        ),
+        (
+            "Edge",
+            base.join("Microsoft").join("Edge").join("User Data"),
+        ),
+        (
+            "Brave",
+            base.join("BraveSoftware")
+                .join("Brave-Browser")
+                .join("User Data"),
+        ),
+        ("Chromium", base.join("Chromium").join("User Data")),
+    ];
+    let mut fixed = Vec::new();
+    for (name, dir) in browsers {
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut did = false;
+        let local_state = dir.join("Local State");
+        if local_state.is_file() && patch_json(&local_state) {
+            did = true;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let n = entry.file_name();
+                let n = n.to_string_lossy();
+                if n == "Default" || n.starts_with("Profile ") {
+                    let p = entry.path().join("Preferences");
+                    if p.is_file() && patch_json(&p) {
+                        did = true;
+                    }
+                }
+            }
+        }
+        if did {
+            fixed.push(name);
+        }
+    }
+    fixed
+}
+
 fn poll_locked(s: &mut BackendSlot, now: Instant) {
     if s.backend.is_none() {
         if let Some(t) = s.last_attempt {
@@ -237,8 +362,21 @@ fn poll_locked(s: &mut BackendSlot, now: Instant) {
         s.last_attempt = Some(now);
         s.backend = load_backend();
     }
-    if let Some(b) = s.backend.as_ref() {
-        let _ = refresh_backend(b);
+    let snap = if let Some(b) = s.backend.as_ref() {
+        Some(refresh_backend(b))
+    } else {
+        None
+    };
+    if let Some(snap) = snap {
+        if snap.on() {
+            let due = s
+                .last_accel_check
+                .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(3));
+            if due {
+                s.last_accel_check = Some(now);
+                let _ = fix_browser_acceleration();
+            }
+        }
     }
 }
 
@@ -263,9 +401,15 @@ pub fn poll_if_due() {
     poll_locked(&mut s, now);
 }
 
+pub struct ToggleOutcome {
+    pub snapshot: Snapshot,
+    /// Chromium browsers whose hardware-acceleration pref was just enabled.
+    pub browser_accel_fixed: Vec<&'static str>,
+}
+
 /// Toggle the real NVIDIA RTX Video Super Resolution setting:
 /// Off -> Auto/last enabled quality, On -> Off.
-pub fn toggle() -> Result<Snapshot, String> {
+pub fn toggle() -> Result<ToggleOutcome, String> {
     let mut s = slot();
     let now = Instant::now();
     s.last_poll = Some(now);
@@ -307,5 +451,13 @@ pub fn toggle() -> Result<Snapshot, String> {
             r
         ));
     }
-    Ok(after)
+    let mut browser_accel_fixed = Vec::new();
+    if after.on() {
+        browser_accel_fixed = fix_browser_acceleration();
+        s.last_accel_check = Some(Instant::now());
+    }
+    Ok(ToggleOutcome {
+        snapshot: after,
+        browser_accel_fixed,
+    })
 }
