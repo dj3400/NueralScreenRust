@@ -988,11 +988,18 @@ fn layout_main(
     let boost = settings.nr_small;
     let reflex2 = settings.reflex2;
     let lens_on = settings.lens;
+    let vsr = crate::rtx_vsr::snapshot();
     let tile_gap = gfx.u(8);
     let tile_h = gfx.u(TILE_H);
     let off_s = "Off";
     let on_s = "On";
     let tiles = [
+        (
+            "rtx_vsr",
+            "RTX VSR",
+            vsr.value_text().to_string(),
+            vsr.on(),
+        ),
         (
             "nr",
             "NR",
@@ -2408,7 +2415,9 @@ fn layout_bar(
     let handle_w = gfx.u(26);
     let fg = settings.frame_generation;
     let multiplier = settings.frame_multiplier.clamp(2, 6);
+    let vsr = crate::rtx_vsr::snapshot();
     let tiles = [
+        ("rtx_vsr", "RTX VSR".to_string(), vsr.on()),
         ("nr", "NR".to_string(), settings.nr_on),
         (
             "frame_generation",
@@ -4566,6 +4575,7 @@ impl UiApp {
             winutil::hide_overlay_window(h);
         }
         app.sync_from_state(true);
+        crate::rtx_vsr::refresh();
         app
     }
 
@@ -4987,6 +4997,23 @@ impl UiApp {
         let key = item.key.clone();
         match &item.kind {
             HKind::Tile { .. } => match key.as_str() {
+                "rtx_vsr" => match crate::rtx_vsr::toggle() {
+                    Ok(s) => {
+                        if s.on() {
+                            if s.value == 5 {
+                                self.notify("RTX Video Super Resolution on (Auto)");
+                            } else {
+                                self.notify(format!(
+                                    "RTX Video Super Resolution on ({})",
+                                    s.value_text()
+                                ));
+                            }
+                        } else {
+                            self.notify("RTX Video Super Resolution off");
+                        }
+                    }
+                    Err(e) => self.notify(e),
+                },
                 "nr" => {
                     self.settings.nr_on = !self.settings.nr_on;
                     self.push_update(false);
@@ -5789,6 +5816,7 @@ impl eframe::App for UiApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::rtx_vsr::poll_if_due();
         self.sync_from_state(false);
         let (status, menu_open, quit) = match self.state.lock() {
             Ok(st) => (st.status.clone(), st.menu_open, st.quit),

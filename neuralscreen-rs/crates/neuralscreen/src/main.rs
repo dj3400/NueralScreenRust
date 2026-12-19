@@ -5,6 +5,7 @@ mod engine;
 mod fg_auto;
 mod hotkeys;
 mod protocol;
+mod rtx_vsr;
 mod taskbar;
 mod ui;
 mod ui_protect;

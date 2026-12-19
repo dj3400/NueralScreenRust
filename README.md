@@ -78,8 +78,20 @@ off.
 
 - **Status line**: state dot, `processing` / `frame generation` / `not
   processing`, GPU name, right-anchored mono readings (`NR`, `FG`).
-- **Tiles**: `NR`, `FG` (shows the live multiplier ×n or Off), `Boost`,
-  `Reflex 2`, `Camera`. **Reflex 2** toggles NeuralScreen's low-latency worker
+- **Tiles**: `RTX VSR`, `NR`, `FG` (shows the live multiplier ×n or Off),
+  `Boost`, `Reflex 2`, `Camera`. **RTX VSR** (first tile at the top) shows and
+  toggles the real NVIDIA driver **RTX Video Super Resolution** setting: it
+  talks to the same `nvcpl.dll` Control Panel/NVIDIA App setting API
+  (`NVCPLAPI_SETTING_VIDEO_SUPER_RESOLUTION_VALUE`, loaded dynamically from
+  `NVIDIA App\NvCpl\nvcpl.dll`) and toggles Off ↔ Auto (or the last enabled
+  quality Q1–Q4). The tile reads the live driver value (`Auto`, `Q1`–`Q4`,
+  `Off`, or `N/A` when NVIDIA App/`nvcpl.dll` is missing or the GPU does not
+  support VSR) and refreshes about once a second. RTX Video Super Resolution is
+  a driver-level video feature: it only affects video played in supported
+  applications (browsers, VLC, etc.) and cannot be forced onto arbitrary
+  captured windows by NeuralScreen; the tile controls NVIDIA's actual setting,
+  while NeuralScreen's own NR upscaling is controlled by the `NR` tile.
+- **Reflex 2** toggles NeuralScreen's low-latency worker
   mode (`reflex2` in `config.json`, default off) **live, without restarting the
   worker**: the worker CPU priority switch applies immediately and the next
   worker spawn uses `NS_GPU_QUEUE_PRIORITY=high`, `NS_GPU_PRIORITY=high`
