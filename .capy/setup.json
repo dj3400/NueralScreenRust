@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "scripts": {
+    "initialize": "set -euo pipefail\nfor f in dist/NeuralScreenRust.exe dist/ns_fg_patch.dll dist/config.default.json; do\n  test -s \"$f\" || { echo \"missing or empty committed dist payload: $f\" >&2; exit 1; }\ndone\nPY=python3\n\"$PY\" -c 'import sys' >/dev/null 2>&1 || PY=python\n\"$PY\" - <<'PY'\nimport pathlib, sys\nroot = pathlib.Path(\"neuralscreen-rs\")\nfor rel in [\"Cargo.toml\", \"Cargo.lock\", \"crates/ns_fg_patch/Cargo.toml\", \"crates/neuralscreen/Cargo.toml\"]:\n    p = root / rel\n    if not p.is_file() or p.stat().st_size == 0:\n        sys.exit(f\"missing or empty Rust manifest/lock: {p}\")\nprint(\"nueralscreenrust: manifests present and committed dist payload verified (Windows-only overlay: eframe + windows-sys + NVIDIA NGX; no Linux build)\")\nPY",
+    "refresh": "set -euo pipefail\nfor f in dist/NeuralScreenRust.exe dist/ns_fg_patch.dll dist/config.default.json; do\n  test -s \"$f\" || { echo \"missing or empty committed dist payload: $f\" >&2; exit 1; }\ndone\nPY=python3\n\"$PY\" -c 'import sys' >/dev/null 2>&1 || PY=python\n\"$PY\" - <<'PY'\nimport pathlib, sys\nroot = pathlib.Path(\"neuralscreen-rs\")\nfor rel in [\"Cargo.toml\", \"Cargo.lock\", \"crates/ns_fg_patch/Cargo.toml\", \"crates/neuralscreen/Cargo.toml\"]:\n    p = root / rel\n    if not p.is_file() or p.stat().st_size == 0:\n        sys.exit(f\"missing or empty Rust manifest/lock: {p}\")\nprint(\"nueralscreenrust: inputs verified\")\nPY"
+  },
+  "timeouts": {
+    "initialize": 60,
+    "refresh": 60
+  },
+  "startup": [],
+  "commands": [
+    {
+      "name": "Verify dist payload",
+      "command": "for f in dist/NeuralScreenRust.exe dist/ns_fg_patch.dll dist/config.default.json; do test -s \"$f\" || { echo \"missing or empty: $f\" >&2; exit 1; }; done && ls -l dist/NeuralScreenRust.exe dist/ns_fg_patch.dll dist/config.default.json"
+    }
+  ]
+}
