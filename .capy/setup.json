@@ -1,18 +1,23 @@
 {
+  "$schema": "https://api.capy.ai/schemas/setup.v1.json",
   "format_version": 1,
   "scripts": {
-    "initialize": "set -euo pipefail\nfor f in dist/NeuralScreenRust.exe dist/ns_fg_patch.dll dist/config.default.json; do\n  test -s \"$f\" || { echo \"missing or empty committed dist payload: $f\" >&2; exit 1; }\ndone\nPY=python3\n\"$PY\" -c 'import sys' >/dev/null 2>&1 || PY=python\n\"$PY\" - <<'PY'\nimport pathlib, sys\nroot = pathlib.Path(\"neuralscreen-rs\")\nfor rel in [\"Cargo.toml\", \"Cargo.lock\", \"crates/ns_fg_patch/Cargo.toml\", \"crates/neuralscreen/Cargo.toml\"]:\n    p = root / rel\n    if not p.is_file() or p.stat().st_size == 0:\n        sys.exit(f\"missing or empty Rust manifest/lock: {p}\")\nprint(\"nueralscreenrust: manifests present and committed dist payload verified (Windows-only overlay: eframe + windows-sys + NVIDIA NGX; no Linux build)\")\nPY",
-    "refresh": "set -euo pipefail\nfor f in dist/NeuralScreenRust.exe dist/ns_fg_patch.dll dist/config.default.json; do\n  test -s \"$f\" || { echo \"missing or empty committed dist payload: $f\" >&2; exit 1; }\ndone\nPY=python3\n\"$PY\" -c 'import sys' >/dev/null 2>&1 || PY=python\n\"$PY\" - <<'PY'\nimport pathlib, sys\nroot = pathlib.Path(\"neuralscreen-rs\")\nfor rel in [\"Cargo.toml\", \"Cargo.lock\", \"crates/ns_fg_patch/Cargo.toml\", \"crates/neuralscreen/Cargo.toml\"]:\n    p = root / rel\n    if not p.is_file() or p.stat().st_size == 0:\n        sys.exit(f\"missing or empty Rust manifest/lock: {p}\")\nprint(\"nueralscreenrust: inputs verified\")\nPY"
+    "initialize": "set -euo pipefail\nfor f in dist/NeuralScreenRust.exe dist/ns_fg_patch.dll dist/config.default.json; do\n  test -s \"$f\" || { echo \"missing or empty committed dist payload: $f\" >&2; exit 1; }\ndone\ncommand -v cargo >/dev/null || { echo \"cargo is not on PATH\" >&2; exit 1; }\ncargo fetch --locked --manifest-path neuralscreen-rs/Cargo.toml\necho \"nueralscreenrust: committed dist payload verified; dependency graph fetched (Windows-only overlay: eframe + windows-sys + NVIDIA NGX, no Linux build)\"",
+    "refresh": "set -euo pipefail\nfor f in dist/NeuralScreenRust.exe dist/ns_fg_patch.dll dist/config.default.json; do\n  test -s \"$f\" || { echo \"missing or empty committed dist payload: $f\" >&2; exit 1; }\ndone\ncommand -v cargo >/dev/null || { echo \"cargo is not on PATH\" >&2; exit 1; }\ncargo fetch --locked --manifest-path neuralscreen-rs/Cargo.toml"
   },
   "timeouts": {
-    "initialize": 60,
-    "refresh": 60
+    "initialize": 300,
+    "refresh": 180
   },
   "startup": [],
   "commands": [
     {
       "name": "Verify dist payload",
       "command": "for f in dist/NeuralScreenRust.exe dist/ns_fg_patch.dll dist/config.default.json; do test -s \"$f\" || { echo \"missing or empty: $f\" >&2; exit 1; }; done && ls -l dist/NeuralScreenRust.exe dist/ns_fg_patch.dll dist/config.default.json"
+    },
+    {
+      "name": "Check dependency graph",
+      "command": "cargo fetch --locked --manifest-path neuralscreen-rs/Cargo.toml && echo \"Cargo.lock resolves\""
     }
   ]
 }
